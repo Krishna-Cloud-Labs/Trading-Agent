@@ -168,6 +168,42 @@ def send_telegram_alert(message):
     payload = {"chat_id": chat_id, "text": message}
     requests.post(address, json=payload, timeout=10)
 
+# Send daily portfolio summary to Telegram
+def send_daily_portfolio_summary():
+    account = trading_client.get_account()
+    equity = float(account.equity)
+    last_equity = float(account.last_equity)
+    cash = float(account.cash)
+
+    # Calculate today's dollar and percentage change since last market close
+    daily_change = equity - last_equity
+    daily_percent = (daily_change / last_equity) * 100 if last_equity > 0 else 0.0
+
+    # List all currently open stock positions
+    positions = trading_client.get_all_positions()
+    if positions:
+        position_lines = []
+        for position in positions:
+            profit_loss = float(position.unrealized_pl)
+            profit_percent = float(position.unrealized_plpc) * 100
+            position_lines.append(
+                f" - {position.symbol}: {position.qty} shares (${profit_loss:+.2f}, {profit_percent:+.1f}%)"
+            )
+        holdings_text = "\n".join(position_lines)
+    else:
+        holdings_text = " - No open positions yet"
+
+    summary_message = (
+        f"Daily Portfolio Summary ({datetime.now().strftime('%Y-%m-%d')})\n"
+        f"Total Value: ${equity:,.2f}\n"
+        f"Cash Available: ${cash:,.2f}\n"
+        f"Today's Change: ${daily_change:+,.2f} ({daily_percent:+.2f}%)\n\n"
+        f"Open Positions:\n{holdings_text}"
+    )
+
+    send_telegram_alert(summary_message)
+    print("Daily portfolio summary sent to Telegram.")
+
 # 4. Run the agent across your entire watchlist
 if __name__ == "__main__":
     watchlist = ["AAPL", "MSFT", "NVDA", "GOOGL"]
@@ -181,4 +217,7 @@ if __name__ == "__main__":
         # Pause 5 seconds between stocks to respect free-tier rate limits
         time.sleep(5)
 
+    # Function call to Send daily portfolio summary to Telegram 
+    send_daily_portfolio_summary()
+    
     print("\nWatchlist scan complete! All decisions logged to trade_log.csv.")
