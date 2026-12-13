@@ -1,3 +1,11 @@
+# Environment variables
 .env
+
+# Virtual environment
 trading_environment/
+
+# Python cache files
 __pycache__/
+
+# Personal trading history
+trade_logs/trade_log.csv

@@ -75,50 +75,51 @@ def risk_manager_check(decision, stock_price, account_balance=10000, max_risk_fr
     return f"APPROVED: {action} (No cash spent)"
 
 # 5. Run both Python tools
-symbol = "AAPL"
-market_report = analyze_stock(symbol)
-news_headlines = get_recent_headlines(symbol)
+if __name__ == "__main__":
+    symbol = "AAPL"
+    market_report = analyze_stock(symbol)
+    news_headlines = get_recent_headlines(symbol)
 
-print("Recent Headlines:")
-for headline in news_headlines:
-    print(f" - {headline}")
+    print("Recent Headlines:")
+    for headline in news_headlines:
+        print(f" - {headline}")
 
-# 6. Send both the numbers and the news to the Artificial Intelligence agent
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+    # 6. Send both the numbers and the news to the Artificial Intelligence agent
+    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
-prompt = f"""
-You are a disciplined stock trading agent. Review this live market report AND recent news headlines, then decide whether to BUY, SELL, or HOLD.
+    prompt = f"""
+    You are a disciplined stock trading agent. Review this live market report AND recent news headlines, then decide whether to BUY, SELL, or HOLD.
 
-Market Report:
-- Stock: {market_report['symbol']}
-- Latest Closing Price: ${market_report['latest_close']}
-- 20-Day Fast Average: ${market_report['fast_average']}
-- 50-Day Slow Average: ${market_report['slow_average']}
-- Relative Strength Index (0 to 100): {market_report['relative_strength_index']}
-- Machine Learning 5-Day Up Probability: {market_report['ml_up_probability']}%
+    Market Report:
+    - Stock: {market_report['symbol']}
+    - Latest Closing Price: ${market_report['latest_close']}
+    - 20-Day Fast Average: ${market_report['fast_average']}
+    - 50-Day Slow Average: ${market_report['slow_average']}
+    - Relative Strength Index (0 to 100): {market_report['relative_strength_index']}
+    - Machine Learning 5-Day Up Probability: {market_report['ml_up_probability']}%
 
-Recent News Headlines:
-{news_headlines}
+    Recent News Headlines:
+    {news_headlines}
 
-Rules:
-- Recommend BUY only if the Machine Learning probability is 55% or higher, the Relative Strength Index is below 70, AND the news headlines do not show a major crisis.
-- Recommend SELL if the Machine Learning probability is 45% or lower.
-- Otherwise, recommend HOLD.
-- Set risk_level to LOW, MEDIUM, or HIGH based on the news and indicators.
-"""
+    Rules:
+    - Recommend BUY only if the Machine Learning probability is 55% or higher, the Relative Strength Index is below 70, AND the news headlines do not show a major crisis.
+    - Recommend SELL if the Machine Learning probability is 45% or lower.
+    - Otherwise, recommend HOLD.
+    - Set risk_level to LOW, MEDIUM, or HIGH based on the news and indicators.
+    """
 
-response = client.models.generate_content(
-    model="gemini-3.5-flash-lite",
-    contents=prompt,
-    config={
-        "response_mime_type": "application/json",
-        "response_schema": TradeDecision,
-    },
-)
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config={
+            "response_mime_type": "application/json",
+            "response_schema": TradeDecision,
+        },
+    )
 
-# 7. Convert the agent's text reply into a Python dictionary and run the Risk Manager
-agent_decision = json.loads(response.text)
-final_order = risk_manager_check(agent_decision, market_report["latest_close"])
+    # 7. Convert the agent's text reply into a Python dictionary and run the Risk Manager
+    agent_decision = json.loads(response.text)
+    final_order = risk_manager_check(agent_decision, market_report["latest_close"])
 
-print("\nAgent Decision:", agent_decision)
-print("Risk Manager Verdict:", final_order)
+    print("\nAgent Decision:", agent_decision)
+    print("Risk Manager Verdict:", final_order)
