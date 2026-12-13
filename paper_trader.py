@@ -2,6 +2,7 @@ import os
 import csv
 import json
 import time
+import requests
 from datetime import datetime
 from dotenv import load_dotenv
 from google import genai
@@ -128,6 +129,11 @@ def run_agent_for_stock(symbol):
             )
             trading_client.submit_order(order_data=order_request)
             execution_status = f"SUBMITTED BRACKET BUY {shares_to_buy} shares (Take-Profit: ${take_profit_price}, Stop-Loss: ${stop_loss_price})"
+            send_telegram_alert(
+                f"BUY {symbol}: {shares_to_buy} shares @ ${current_price:.2f}\n"
+                f"Take-Profit: ${take_profit_price} | Stop-Loss: ${stop_loss_price}\n"
+                f"Reason: {decision['reason']}"
+)
         else:
             execution_status = "SKIPPED: Insufficient cash within 5% limit"
     elif action == "SELL" and owned_shares > 0:
@@ -139,11 +145,28 @@ def run_agent_for_stock(symbol):
         )
         trading_client.submit_order(order_data=order_request)
         execution_status = f"SUBMITTED SELL {owned_shares} shares"
+        send_telegram_alert(
+            f"SELL {symbol}: {owned_shares} shares @ ${market_report['latest_close']:.2f}\n"
+            f"Reason: {decision['reason']}"
+)
     else:
         execution_status = f"NO ORDER: Action={action}, Owned={owned_shares}"
 
     print(f"Result: {execution_status}")
     log_trade_decision(market_report, decision, execution_status)
+
+# Send Telegram alert for significant actions
+def send_telegram_alert(message):
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+
+    if not token or not chat_id:
+        print("Telegram not configured—skipping alert.")
+        return
+
+    address = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {"chat_id": chat_id, "text": message}
+    requests.post(address, json=payload, timeout=10)
 
 # 4. Run the agent across your entire watchlist
 if __name__ == "__main__":
