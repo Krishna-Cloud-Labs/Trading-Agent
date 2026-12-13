@@ -1,0 +1,31 @@
+name: Daily AI Paper Trader
+
+on:
+  schedule:
+    # Runs Monday to Friday at 15:00 Coordinated Universal Time
+    # (10:00 AM Eastern Time / 8:30 PM Indian Standard Time)
+    - cron: "0 15 * * 1-5"
+  workflow_dispatch: # Adds a manual "Run workflow" button so you can test anytime
+
+jobs:
+  run-trading-bot:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download project code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install required libraries
+        run: pip install -r requirements.txt
+
+      - name: Run the trading agent
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: python paper_trader.py
