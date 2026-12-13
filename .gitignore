@@ -9,3 +9,6 @@ __pycache__/
 
 # Personal trading history
 trade_logs/trade_log.csv
+
+# MacOS system files
+.DS_Store
