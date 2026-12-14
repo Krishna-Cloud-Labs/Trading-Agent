@@ -4,7 +4,8 @@ on:
   schedule:
     # Runs Monday to Friday at 15:00 Coordinated Universal Time
     # (10:00 AM Eastern Time / 8:30 PM Indian Standard Time)
-    - cron: "0 15 * * 1-5"
+    #(8:07 PM IST / 9:37 AM EST)
+    - cron: "37 14 * * 1-5" 
   workflow_dispatch: # Adds a manual "Run workflow" button so you can test anytime
 
 jobs:

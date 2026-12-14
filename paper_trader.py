@@ -3,6 +3,8 @@ import csv
 import json
 import time
 import requests
+import random
+from google.genai import errors
 from datetime import datetime
 from dotenv import load_dotenv
 from google import genai
@@ -20,6 +22,40 @@ trading_client = TradingClient(
 )
 ai_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
+
+# Put your current model first, followed by a fast fallback model
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",      # Primary (fastest/ lowest cost)
+    "gemini-4-hydrogen",  # Fallback if 3.5 Flash-Lite is unavailable or rate-limited or returns 503
+]
+
+RETRYABLE_STATUS_CODES = {429, 500, 503, 504}
+
+def generate_with_retry(client, prompt, config=None, models=GEMINI_MODELS, max_attempts=3):
+    last_error = None
+
+    for model in models:
+        for attempt in range(max_attempts):
+            try:
+                kwargs = {"model": model, "contents": prompt}
+                if config is not None:
+                    kwargs["config"] = config
+                return client.models.generate_content(**kwargs)
+
+            except errors.APIError as e:
+                last_error = e
+                # Only retry transient server/rate errors; fail fast on 400/401/403
+                if e.code in RETRYABLE_STATUS_CODES:
+                    if attempt < max_attempts - 1:
+                        delay = (2 ** attempt) * 2 + random.uniform(0.5, 1.5)
+                        print(f"[{model}] HTTP {e.code} — retrying in {delay:.1f}s (attempt {attempt + 1}/{max_attempts})...")
+                        time.sleep(delay)
+                        continue
+                    print(f"[{model}] Still returning {e.code} after {max_attempts} attempts. Trying next model...")
+                    break  # Move to the next fallback model
+                raise  # Non-retryable client error
+
+    raise last_error
 # 2. Helper functions
 def get_owned_shares(symbol):
     try:
@@ -88,9 +124,9 @@ def run_agent_for_stock(symbol):
     - Set risk_level to LOW, MEDIUM, or HIGH.
     """
 
-    response = ai_client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
+    response = generate_with_retry(
+        ai_client,
+        prompt,
         config={
             "response_mime_type": "application/json",
             "response_schema": TradeDecision,
@@ -161,12 +197,34 @@ def send_telegram_alert(message):
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
     if not token or not chat_id:
-        print("Telegram not configured—skipping alert.")
-        return
+        print("::warning file=paper_trader.py::Telegram secrets missing—skipping alert.")
+        return False
 
     address = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {"chat_id": chat_id, "text": message}
-    requests.post(address, json=payload, timeout=10)
+
+    try:
+        response = requests.post(address, json=payload, timeout=10)
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+
+        if not response.ok or not data.get("ok"):
+            description = data.get("description", response.text or "Unknown error")
+            print(
+                f"::error file=paper_trader.py::Telegram alert failed "
+                f"(HTTP {response.status_code}): {description}"
+            )
+            return False
+
+        return True
+
+    except requests.RequestException as exc:
+        # Mask the bot token in case the URL appears in the connection error
+        safe_error = str(exc).replace(token, "***")
+        print(f"::error file=paper_trader.py::Telegram network error: {safe_error}")
+        return False
 
 # Send daily portfolio summary to Telegram
 def send_daily_portfolio_summary():
@@ -201,23 +259,39 @@ def send_daily_portfolio_summary():
         f"Open Positions:\n{holdings_text}"
     )
 
-    send_telegram_alert(summary_message)
-    print("Daily portfolio summary sent to Telegram.")
+    if send_telegram_alert(summary_message):
+            print("Daily portfolio summary sent to Telegram.")
 
 # 4. Run the agent across your entire watchlist
 if __name__ == "__main__":
     watchlist = ["AAPL", "MSFT", "NVDA", "GOOGL"]
+    skipped_stocks = []
 
     for stock_symbol in watchlist:
         try:
             run_agent_for_stock(stock_symbol)
+        except errors.APIError as api_error:
+            reason = f"Gemini API {api_error.code}: {api_error.message}"
+            print(f"Error scanning {stock_symbol}: {reason}")
+            skipped_stocks.append(f" - {stock_symbol}: {reason}")
         except Exception as error:
             print(f"Error scanning {stock_symbol}: {error}")
+            skipped_stocks.append(f" - {stock_symbol}: {error}")
 
         # Pause 5 seconds between stocks to respect free-tier rate limits
         time.sleep(5)
 
-    # Function call to Send daily portfolio summary to Telegram 
+    # Notify on Telegram if any stocks were skipped
+    if skipped_stocks:
+        alert_text = (
+            f"Warning: {len(skipped_stocks)} stock(s) skipped during scan:\n"
+            + "\n".join(skipped_stocks)
+        )
+        send_telegram_alert(alert_text)
+        print("Skipped-stock alert sent to Telegram.")
+
+    # Send daily portfolio summary to Telegram
     send_daily_portfolio_summary()
     
+
     print("\nWatchlist scan complete! All decisions logged to trade_log.csv.")

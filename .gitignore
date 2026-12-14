@@ -8,7 +8,7 @@ trading_environment/
 __pycache__/
 
 # Personal trading history
-trade_logs/trade_log.csv
+trade_log.csv
 
 # MacOS system files
-.DS_Store
+.DS_Storetrade_log.csv
