@@ -3,6 +3,9 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 from dotenv import load_dotenv
+import json
+from trading_agent import analyze_stock, get_recent_headlines, TradeDecision
+from paper_trader import ai_client, generate_with_retry
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import GetOrdersRequest
 from alpaca.trading.enums import QueryOrderStatus
@@ -90,5 +93,48 @@ if ticker:
         # Handle multi-index columns if returned by yfinance
         close_prices = data["Close"][ticker] if isinstance(data.columns, pd.MultiIndex) else data["Close"]
         st.line_chart(close_prices)
+
+    if st.button(f"Run AI + ML Analyzer on {ticker}", type="primary"):
+        with st.spinner(f"Running ML model and Gemini news analysis for {ticker}..."):
+            report = analyze_stock(ticker)
+            news_headlines = get_recent_headlines(ticker)
+
+            prompt = f"""
+            You are a disciplined stock trading agent. Review this live market report and recent news headlines, then decide whether to BUY, SELL, or HOLD.
+
+            Market Report:
+            - Stock: {report['symbol']}
+            - Latest Closing Price: ${report['latest_close']}
+            - 20-Day Fast Average: ${report['fast_average']}
+            - 50-Day Slow Average: ${report['slow_average']}
+            - Relative Strength Index (0 to 100): {report['relative_strength_index']}
+            - Machine Learning 5-Day Up Probability: {report['ml_up_probability']}%
+
+            Recent News Headlines:
+            {news_headlines}
+
+            Rules:
+            - Recommend BUY only if the Machine Learning probability is 55% or higher, the Relative Strength Index is below 70, AND the news headlines do not show a major crisis.
+            - Recommend SELL if the Machine Learning probability is 45% or lower.
+            - Otherwise, recommend HOLD.
+            - Set risk_level to LOW, MEDIUM, or HIGH.
+            """
+
+            response = generate_with_retry(
+                ai_client,
+                prompt,
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": TradeDecision,
+                },
+            )
+            decision = json.loads(response.text)
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Agent Decision", decision["action"])
+        c2.metric("Risk Level", decision["risk_level"])
+        c3.metric("ML 5-Day Up Probability", f"{report['ml_up_probability']:.1f}%")
+
+        st.info(f"**Gemini Reasoning:** {decision['reason']}")
     else:
         st.warning(f"No data found for {ticker}.")
