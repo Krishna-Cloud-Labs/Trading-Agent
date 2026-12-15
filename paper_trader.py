@@ -2,34 +2,46 @@ import os
 import csv
 import json
 import time
-import requests
 import random
-from google.genai import errors
+import requests
 from datetime import datetime
 from dotenv import load_dotenv
 from google import genai
+from google.genai import errors
+from supabase import create_client
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest, GetOrdersRequest, TakeProfitRequest, StopLossRequest
+from alpaca.trading.requests import (
+    MarketOrderRequest,
+    GetOrdersRequest,
+    TakeProfitRequest,
+    StopLossRequest,
+)
 from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus, OrderClass
 from trading_agent import analyze_stock, get_recent_headlines, TradeDecision
 
-# 1. Load your secret keys and connect to Alpaca (Paper Mode) and Gemini
+# 1. Load secret keys and connect to Alpaca (Paper Mode), Gemini, and Supabase
 load_dotenv()
+
 trading_client = TradingClient(
     os.getenv("ALPACA_API_KEY"),
     os.getenv("ALPACA_SECRET_KEY"),
-    paper=True
+    paper=True,
 )
 ai_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+supabase = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
 
-# Put your current model first, followed by a fast fallback model
+DEFAULT_WATCHLIST = ["AAPL", "MSFT", "NVDA", "GOOGL"]
+
 GEMINI_MODELS = [
-    "gemini-3.5-flash-lite",      # Primary (fastest/ lowest cost)
-    "gemini-4-hydrogen",  # Fallback if 3.5 Flash-Lite is unavailable or rate-limited or returns 503
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
 ]
 
 RETRYABLE_STATUS_CODES = {429, 500, 503, 504}
+
 
 def generate_with_retry(client, prompt, config=None, models=GEMINI_MODELS, max_attempts=3):
     last_error = None
@@ -44,7 +56,6 @@ def generate_with_retry(client, prompt, config=None, models=GEMINI_MODELS, max_a
 
             except errors.APIError as e:
                 last_error = e
-                # Only retry transient server/rate errors; fail fast on 400/401/403
                 if e.code in RETRYABLE_STATUS_CODES:
                     if attempt < max_attempts - 1:
                         delay = (2 ** attempt) * 2 + random.uniform(0.5, 1.5)
@@ -52,11 +63,37 @@ def generate_with_retry(client, prompt, config=None, models=GEMINI_MODELS, max_a
                         time.sleep(delay)
                         continue
                     print(f"[{model}] Still returning {e.code} after {max_attempts} attempts. Trying next model...")
-                    break  # Move to the next fallback model
-                raise  # Non-retryable client error
+                    break
+                raise
 
     raise last_error
+
+
 # 2. Helper functions
+def load_supabase_stock_settings():
+    """Fetch per-stock TP/SL rules from Supabase `stock_settings` table."""
+    if not supabase:
+        print("::warning file=paper_trader.py::Supabase credentials missing—using 10.0% TP / 5.0% SL defaults.")
+        return {}
+
+    try:
+        response = supabase.table("stock_settings").select("*").order("symbol").execute()
+        rows = response.data or []
+        settings = {
+            row["symbol"].upper(): (
+                float(row["take_profit_pct"]),
+                float(row["stop_loss_pct"]),
+            )
+            for row in rows
+            if "symbol" in row
+        }
+        print(f"Loaded Supabase settings for {len(settings)} stock(s): {settings}")
+        return settings
+    except Exception as exc:
+        print(f"::warning file=paper_trader.py::Failed to read Supabase settings ({exc})—using defaults.")
+        return {}
+
+
 def get_owned_shares(symbol):
     try:
         position = trading_client.get_open_position(symbol)
@@ -64,20 +101,12 @@ def get_owned_shares(symbol):
     except Exception:
         return 0.0
 
-def has_pending_order(symbol):
+
+def get_open_orders_for_symbol(symbol):
     request = GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])
-    open_orders = trading_client.get_orders(filter=request)
-    return len(open_orders) > 0
+    return trading_client.get_orders(filter=request)
 
 
-def get_stock_limits(symbol):
-    if os.path.exists("stock_config.json"):
-        with open("stock_config.json", "r") as f:
-            config = json.load(f)
-        if symbol in config:
-            return config[symbol]["take_profit_pct"], config[symbol]["stop_loss_pct"]
-    return 10.0, 5.0  # Fallback defaults
-    
 def log_trade_decision(market_report, decision, execution_status, filename="trade_log.csv"):
     file_exists = os.path.isfile(filename)
 
@@ -86,7 +115,7 @@ def log_trade_decision(market_report, decision, execution_status, filename="trad
         if not file_exists:
             writer.writerow([
                 "Timestamp", "Symbol", "Price", "ML_Up_Probability",
-                "Action", "Risk_Level", "Execution_Status", "Reason"
+                "Action", "Risk_Level", "Execution_Status", "Reason",
             ])
         writer.writerow([
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -96,41 +125,46 @@ def log_trade_decision(market_report, decision, execution_status, filename="trad
             decision["action"],
             decision["risk_level"],
             execution_status,
-            decision["reason"]
+            decision["reason"],
         ])
 
+
 # 3. Main function that analyzes and trades a single stock
-def run_agent_for_stock(symbol):
+def run_agent_for_stock(symbol, stock_settings):
     print(f"\n--- Scanning {symbol} ---")
     account = trading_client.get_account()
     available_cash = float(account.cash)
     owned_shares = get_owned_shares(symbol)
-    pending_order = has_pending_order(symbol)
+    open_orders = get_open_orders_for_symbol(symbol)
+    has_pending_buy = any(order.side == OrderSide.BUY for order in open_orders)
 
     market_report = analyze_stock(symbol)
     news_headlines = get_recent_headlines(symbol)
 
-    print(f"Cash Available: ${available_cash:,.2f} | Owned ({symbol}): {owned_shares} | Pending Order: {pending_order}")
+    print(
+        f"Cash Available: ${available_cash:,.2f} | Owned ({symbol}): {owned_shares} | "
+        f"Pending Buy: {has_pending_buy} | Open Orders: {len(open_orders)}"
+    )
 
     prompt = f"""
     You are a disciplined stock trading agent. Review this live market report and recent news headlines, then decide whether to BUY, SELL, or HOLD.
 
     Market Report:
-    - Stock: {market_report['symbol']}
-    - Latest Closing Price: ${market_report['latest_close']}
-    - 20-Day Fast Average: ${market_report['fast_average']}
-    - 50-Day Slow Average: ${market_report['slow_average']}
-    - Relative Strength Index (0 to 100): {market_report['relative_strength_index']}
-    - Machine Learning 5-Day Up Probability: {market_report['ml_up_probability']}%
+- Stock: {market_report['symbol']}
+- Latest Closing Price: ${market_report['latest_close']}
+- 20-Day Fast Average: ${market_report['fast_average']}
+- 50-Day Slow Average: ${market_report['slow_average']}
+- Relative Strength Index (0 to 100): {market_report['relative_strength_index']}
+- Machine Learning 5-Day Up Probability: {market_report['ml_up_probability']}%
 
     Recent News Headlines:
     {news_headlines}
 
     Rules:
-    - Recommend BUY only if the Machine Learning probability is 55% or higher, the Relative Strength Index is below 70, AND the news headlines do not show a major crisis.
-    - Recommend SELL if the Machine Learning probability is 45% or lower.
-    - Otherwise, recommend HOLD.
-    - Set risk_level to LOW, MEDIUM, or HIGH.
+- Recommend BUY only if the Machine Learning probability is 55% or higher, the Relative Strength Index is below 70, AND the news headlines do not show a major crisis.
+- Recommend SELL if the Machine Learning probability is 45% or lower.
+- Otherwise, recommend HOLD.
+- Set risk_level to LOW, MEDIUM, or HIGH.
     """
 
     response = generate_with_retry(
@@ -150,8 +184,8 @@ def run_agent_for_stock(symbol):
     print(f"Reason: {decision['reason']}")
 
     # Risk Manager Guardrail & Order Execution
-    if pending_order:
-        execution_status = "SKIPPED: Pending order already exists"
+    if has_pending_buy:
+        execution_status = "SKIPPED: Pending BUY order already exists"
     elif action == "BUY" and risk_level == "HIGH":
         execution_status = "BLOCKED: Risk Manager stopped HIGH risk trade"
     elif action == "BUY" and owned_shares == 0:
@@ -160,7 +194,7 @@ def run_agent_for_stock(symbol):
         shares_to_buy = int(max_spend // current_price)
 
         if shares_to_buy > 0:
-            tp_pct, sl_pct = get_stock_limits(symbol)
+            tp_pct, sl_pct = stock_settings.get(symbol, (10.0, 5.0))
             take_profit_price = round(current_price * (1 + tp_pct / 100), 2)
             stop_loss_price = round(current_price * (1 - sl_pct / 100), 2)
 
@@ -171,37 +205,40 @@ def run_agent_for_stock(symbol):
                 time_in_force=TimeInForce.GTC,
                 order_class=OrderClass.BRACKET,
                 take_profit=TakeProfitRequest(limit_price=take_profit_price),
-                stop_loss=StopLossRequest(stop_price=stop_loss_price)
+                stop_loss=StopLossRequest(stop_price=stop_loss_price),
             )
             trading_client.submit_order(order_data=order_request)
-            execution_status = f"SUBMITTED BRACKET BUY {shares_to_buy} shares (Take-Profit: ${take_profit_price}, Stop-Loss: ${stop_loss_price})"
+            execution_status = (
+                f"SUBMITTED BRACKET BUY {shares_to_buy} shares "
+                f"(TP {tp_pct}%: ${take_profit_price}, SL {sl_pct}%: ${stop_loss_price})"
+            )
             send_telegram_alert(
                 f"BUY {symbol}: {shares_to_buy} shares @ ${current_price:.2f}\n"
-                f"Take-Profit: ${take_profit_price} | Stop-Loss: ${stop_loss_price}\n"
+                f"Take-Profit ({tp_pct}%): ${take_profit_price} | Stop-Loss ({sl_pct}%): ${stop_loss_price}\n"
                 f"Reason: {decision['reason']}"
-)
+            )
         else:
             execution_status = "SKIPPED: Insufficient cash within 5% limit"
     elif action == "SELL" and owned_shares > 0:
-        order_request = MarketOrderRequest(
-            symbol=symbol,
-            qty=owned_shares,
-            side=OrderSide.SELL,
-            time_in_force=TimeInForce.DAY
-        )
-        trading_client.submit_order(order_data=order_request)
+        # Cancel open bracket exit orders first so shares are unlocked before closing
+        for order in open_orders:
+            trading_client.cancel_order_by_id(order.id)
+        if open_orders:
+            time.sleep(1)
+
+        trading_client.close_position(symbol)
         execution_status = f"SUBMITTED SELL {owned_shares} shares"
         send_telegram_alert(
             f"SELL {symbol}: {owned_shares} shares @ ${market_report['latest_close']:.2f}\n"
             f"Reason: {decision['reason']}"
-)
+        )
     else:
         execution_status = f"NO ORDER: Action={action}, Owned={owned_shares}"
 
     print(f"Result: {execution_status}")
     log_trade_decision(market_report, decision, execution_status)
 
-# Send Telegram alert for significant actions
+
 def send_telegram_alert(message):
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
@@ -231,23 +268,20 @@ def send_telegram_alert(message):
         return True
 
     except requests.RequestException as exc:
-        # Mask the bot token in case the URL appears in the connection error
         safe_error = str(exc).replace(token, "***")
         print(f"::error file=paper_trader.py::Telegram network error: {safe_error}")
         return False
 
-# Send daily portfolio summary to Telegram
+
 def send_daily_portfolio_summary():
     account = trading_client.get_account()
     equity = float(account.equity)
     last_equity = float(account.last_equity)
     cash = float(account.cash)
 
-    # Calculate today's dollar and percentage change since last market close
     daily_change = equity - last_equity
     daily_percent = (daily_change / last_equity) * 100 if last_equity > 0 else 0.0
 
-    # List all currently open stock positions
     positions = trading_client.get_all_positions()
     if positions:
         position_lines = []
@@ -270,16 +304,18 @@ def send_daily_portfolio_summary():
     )
 
     if send_telegram_alert(summary_message):
-            print("Daily portfolio summary sent to Telegram.")
+        print("Daily portfolio summary sent to Telegram.")
+
 
 # 4. Run the agent across your entire watchlist
 if __name__ == "__main__":
-    watchlist = ["AAPL", "MSFT", "NVDA", "GOOGL"]
+    stock_settings = load_supabase_stock_settings()
+    watchlist = list(stock_settings.keys()) if stock_settings else DEFAULT_WATCHLIST
     skipped_stocks = []
 
     for stock_symbol in watchlist:
         try:
-            run_agent_for_stock(stock_symbol)
+            run_agent_for_stock(stock_symbol, stock_settings)
         except errors.APIError as api_error:
             reason = f"Gemini API {api_error.code}: {api_error.message}"
             print(f"Error scanning {stock_symbol}: {reason}")
@@ -288,10 +324,8 @@ if __name__ == "__main__":
             print(f"Error scanning {stock_symbol}: {error}")
             skipped_stocks.append(f" - {stock_symbol}: {error}")
 
-        # Pause 5 seconds between stocks to respect free-tier rate limits
         time.sleep(5)
 
-    # Notify on Telegram if any stocks were skipped
     if skipped_stocks:
         alert_text = (
             f"Warning: {len(skipped_stocks)} stock(s) skipped during scan:\n"
@@ -300,8 +334,6 @@ if __name__ == "__main__":
         send_telegram_alert(alert_text)
         print("Skipped-stock alert sent to Telegram.")
 
-    # Send daily portfolio summary to Telegram
     send_daily_portfolio_summary()
-    
 
     print("\nWatchlist scan complete! All decisions logged to trade_log.csv.")
