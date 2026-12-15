@@ -69,6 +69,15 @@ def has_pending_order(symbol):
     open_orders = trading_client.get_orders(filter=request)
     return len(open_orders) > 0
 
+
+def get_stock_limits(symbol):
+    if os.path.exists("stock_config.json"):
+        with open("stock_config.json", "r") as f:
+            config = json.load(f)
+        if symbol in config:
+            return config[symbol]["take_profit_pct"], config[symbol]["stop_loss_pct"]
+    return 10.0, 5.0  # Fallback defaults
+    
 def log_trade_decision(market_report, decision, execution_status, filename="trade_log.csv"):
     file_exists = os.path.isfile(filename)
 
@@ -151,8 +160,9 @@ def run_agent_for_stock(symbol):
         shares_to_buy = int(max_spend // current_price)
 
         if shares_to_buy > 0:
-            take_profit_price = round(current_price * 1.10, 2)
-            stop_loss_price = round(current_price * 0.95, 2)
+            tp_pct, sl_pct = get_stock_limits(symbol)
+            take_profit_price = round(current_price * (1 + tp_pct / 100), 2)
+            stop_loss_price = round(current_price * (1 - sl_pct / 100), 2)
 
             order_request = MarketOrderRequest(
                 symbol=symbol,
