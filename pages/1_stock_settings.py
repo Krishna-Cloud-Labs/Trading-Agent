@@ -1,4 +1,5 @@
 import os
+import requests
 import streamlit as st
 from dotenv import load_dotenv
 from supabase import create_client
@@ -40,5 +41,19 @@ if new_symbol and new_symbol not in [r["symbol"] for r in updated_rows]:
 
 if st.button("Save Settings to Cloud", type="primary"):
     supabase.table("stock_settings").upsert(updated_rows).execute()
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if token and chat_id:
+        lines = "\n".join(
+            f"- {r['symbol']}: TP {r['take_profit_pct']}% | SL {r['stop_loss_pct']}%"
+            for r in updated_rows
+        )
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": f"Updated Stock Settings:\n{lines}"},
+            timeout=10,
+        )
+
     st.success("Saved to Supabase! Your bot will use these Take-Profit and Stop-Loss limits.")
     st.rerun()
