@@ -1,7 +1,6 @@
 import os
 import csv
 import time
-import random
 import requests
 from datetime import datetime
 from dotenv import load_dotenv
@@ -16,7 +15,24 @@ from alpaca.trading.requests import (
     StopLossRequest,
 )
 from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus, OrderClass
-from trading_agent import analyze_stock, get_recent_headlines, TradeDecision
+from trading_agent import (
+    GEMINI_MODELS,
+    analyze_stock,
+    build_trade_prompt,
+    generate_with_retry,
+    get_recent_headlines,
+    TradeDecision,
+)
+from risk_rules import (
+    DEFAULT_STOP_LOSS_PCT,
+    DEFAULT_TAKE_PROFIT_PCT,
+    bracket_prices,
+    calculate_shares_to_buy,
+    daily_loss_exceeded,
+    final_action,
+    MAX_DAILY_LOSS_PCT,
+    parse_stock_settings,
+)
 
 # 1. Load secret keys and connect to Alpaca (Paper Mode), Gemini, and Supabase
 load_dotenv()
@@ -34,41 +50,23 @@ supabase = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABAS
 
 DEFAULT_WATCHLIST = ["AAPL", "MSFT", "NVDA", "GOOGL"]
 
-GEMINI_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
-]
-
-RETRYABLE_STATUS_CODES = {429, 500, 503, 504}
-
-
-def generate_with_retry(client, prompt, config=None, models=GEMINI_MODELS, max_attempts=3):
-    last_error = None
-
-    for model in models:
-        for attempt in range(max_attempts):
-            try:
-                kwargs = {"model": model, "contents": prompt}
-                if config is not None:
-                    kwargs["config"] = config
-                return client.models.generate_content(**kwargs)
-
-            except errors.APIError as e:
-                last_error = e
-                if e.code in RETRYABLE_STATUS_CODES:
-                    if attempt < max_attempts - 1:
-                        delay = (2 ** attempt) * 2 + random.uniform(0.5, 1.5)
-                        print(f"[{model}] HTTP {e.code} — retrying in {delay:.1f}s (attempt {attempt + 1}/{max_attempts})...")
-                        time.sleep(delay)
-                        continue
-                    print(f"[{model}] Still returning {e.code} after {max_attempts} attempts. Trying next model...")
-                    break
-                raise
-
-    raise last_error
-
-
 # 2. Helper functions
+def check_market_open(client=None):
+    """Return (is_open, message) from Alpaca's market clock.
+
+    Fails safe: if the clock cannot be read, the market is treated as closed
+    so no orders are queued at an unknown price.
+    """
+    client = client or trading_client
+    try:
+        clock = client.get_clock()
+    except Exception as exc:
+        return False, f"Could not read Alpaca market clock ({type(exc).__name__}); skipping trades."
+    if clock.is_open:
+        return True, "Market is open."
+    return False, f"Market is closed (next open: {clock.next_open}); skipping trades."
+
+
 def load_supabase_stock_settings():
     """Fetch per-stock TP/SL rules from Supabase `stock_settings` table."""
     if not supabase:
@@ -77,15 +75,9 @@ def load_supabase_stock_settings():
 
     try:
         response = supabase.table("stock_settings").select("*").order("symbol").execute()
-        rows = response.data or []
-        settings = {
-            row["symbol"].upper(): (
-                float(row["take_profit_pct"]),
-                float(row["stop_loss_pct"]),
-            )
-            for row in rows
-            if "symbol" in row
-        }
+        settings, problems = parse_stock_settings(response.data or [])
+        for problem in problems:
+            print(f"::warning file=paper_trader.py::Skipping invalid Supabase setting: {problem}")
         print(f"Loaded Supabase settings for {len(settings)} stock(s): {settings}")
         return settings
     except Exception as exc:
@@ -103,6 +95,51 @@ def get_owned_shares(symbol):
 def get_open_orders_for_symbol(symbol):
     request = GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])
     return trading_client.get_orders(filter=request)
+
+
+def wait_for_orders_cleared(symbol, timeout_seconds=15.0, poll_seconds=0.5, sleep=None):
+    """Poll until the symbol has no open orders. Returns the orders still open."""
+    sleep = sleep or time.sleep
+    remaining = get_open_orders_for_symbol(symbol)
+    waited = 0.0
+    while remaining and waited < timeout_seconds:
+        sleep(poll_seconds)
+        waited += poll_seconds
+        remaining = get_open_orders_for_symbol(symbol)
+    return remaining
+
+
+def sell_position(symbol, open_orders, owned_shares, sleep=None):
+    """Cancel bracket exit orders, confirm they are gone, then close the position.
+
+    Returns (sold, status). The position is only closed after Alpaca confirms
+    no open orders remain, so shares are never left locked or half-protected.
+    """
+    for order in open_orders:
+        try:
+            trading_client.cancel_order_by_id(order.id)
+        except Exception as exc:
+            # The order may have just filled or already been cancelled; the
+            # check below decides whether it is safe to continue.
+            print(f"::warning file=paper_trader.py::Cancel of {symbol} order {order.id} failed ({type(exc).__name__})")
+
+    if open_orders:
+        remaining = wait_for_orders_cleared(symbol, sleep=sleep)
+        if remaining:
+            return False, (
+                f"FAILED SELL: {len(remaining)} exit order(s) still open after cancel; "
+                f"position not closed. Check {symbol} protection in Alpaca."
+            )
+
+    try:
+        trading_client.close_position(symbol)
+    except Exception as exc:
+        protection = "its stop-loss/take-profit orders were cancelled" if open_orders else "no exit orders were open"
+        return False, (
+            f"FAILED SELL: close_position error ({type(exc).__name__}: {exc}); "
+            f"{protection}, so the position may be UNPROTECTED."
+        )
+    return True, f"SUBMITTED SELL {owned_shares} shares"
 
 
 def log_trade_decision(market_report, decision, execution_status, filename="trade_log.csv"):
@@ -144,26 +181,7 @@ def run_agent_for_stock(symbol, stock_settings):
         f"Pending Buy: {has_pending_buy} | Open Orders: {len(open_orders)}"
     )
 
-    prompt = f"""
-    You are a disciplined stock trading agent. Review this live market report and recent news headlines, then decide whether to BUY, SELL, or HOLD.
-
-    Market Report:
-- Stock: {market_report['symbol']}
-- Latest Closing Price: ${market_report['latest_close']}
-- 20-Day Fast Average: ${market_report['fast_average']}
-- 50-Day Slow Average: ${market_report['slow_average']}
-- Relative Strength Index (0 to 100): {market_report['relative_strength_index']}
-- Machine Learning 5-Day Up Probability: {market_report['ml_up_probability']}%
-
-    Recent News Headlines:
-    {news_headlines}
-
-    Rules:
-- Recommend BUY only if the Machine Learning probability is 55% or higher, the Relative Strength Index is below 70, AND the news headlines do not show a major crisis.
-- Recommend SELL if the Machine Learning probability is 45% or lower.
-- Otherwise, recommend HOLD.
-- Set risk_level to LOW, MEDIUM, or HIGH.
-    """
+    prompt = build_trade_prompt(market_report, news_headlines)
 
     response = generate_with_retry(
         ai_client,
@@ -175,17 +193,24 @@ def run_agent_for_stock(symbol, stock_settings):
     )
 
     decision = TradeDecision.model_validate_json(response.text).model_dump()
-    action = decision["action"].upper()
+    llm_action = decision["action"].upper()
     risk_level = decision["risk_level"].upper()
 
-    print(f"Agent Decision: {action} (Risk: {risk_level})")
+    # The Python rules decide; Gemini can only veto a BUY or add a protective SELL.
+    action, override_note = final_action(llm_action, risk_level, market_report)
+
+    print(f"Agent Decision: {llm_action} (Risk: {risk_level}) -> Final: {action}")
     print(f"Reason: {decision['reason']}")
+    if override_note:
+        print(f"Rule override: {override_note}")
 
     # Risk Manager Guardrail & Order Execution
     if has_pending_buy:
         execution_status = "SKIPPED: Pending BUY order already exists"
-    elif action == "BUY" and risk_level == "HIGH":
-        execution_status = "BLOCKED: Risk Manager stopped HIGH risk trade"
+    elif override_note and override_note.startswith("BLOCKED"):
+        execution_status = override_note
+    elif action == "BUY" and daily_loss_exceeded(float(account.equity), float(account.last_equity)):
+        execution_status = f"BLOCKED: Daily loss limit ({MAX_DAILY_LOSS_PCT}%) reached; no new buys today"
     elif action == "BUY" and owned_shares == 0:
         account_equity = float(account.equity)
         positions = trading_client.get_all_positions()
@@ -204,18 +229,16 @@ def run_agent_for_stock(symbol, stock_settings):
                 continue
             pending_buy_value += float(order.qty or 0) * float(price)
 
-        # Keep total invested plus pending buy exposure at or below 20% of
-        # equity (four default symbols at 5% each), and cap each new symbol at 5%.
-        portfolio_room = account_equity * 0.20 - held_value - pending_buy_value
-        symbol_cap = account_equity * 0.05
-        max_spend = min(available_cash * 0.05, portfolio_room, symbol_cap)
+        # Caps (see risk_rules): 20% of equity in total, 5% per symbol, 5% of cash per buy.
         current_price = market_report["latest_close"]
-        shares_to_buy = 0 if has_unpriced_pending_buy else int(max(0, max_spend) // current_price)
+        shares_to_buy = calculate_shares_to_buy(
+            current_price, available_cash, account_equity, held_value,
+            pending_buy_value, has_unpriced_pending_buy,
+        )
 
         if shares_to_buy > 0:
-            tp_pct, sl_pct = stock_settings.get(symbol, (10.0, 5.0))
-            take_profit_price = round(current_price * (1 + tp_pct / 100), 2)
-            stop_loss_price = round(current_price * (1 - sl_pct / 100), 2)
+            tp_pct, sl_pct = stock_settings.get(symbol, (DEFAULT_TAKE_PROFIT_PCT, DEFAULT_STOP_LOSS_PCT))
+            take_profit_price, stop_loss_price = bracket_prices(current_price, tp_pct, sl_pct)
 
             order_request = MarketOrderRequest(
                 symbol=symbol,
@@ -239,23 +262,21 @@ def run_agent_for_stock(symbol, stock_settings):
         else:
             execution_status = "SKIPPED: Insufficient cash within 5% limit"
     elif action == "SELL" and owned_shares > 0:
-        # Cancel open bracket exit orders first so shares are unlocked before closing
-        for order in open_orders:
-            trading_client.cancel_order_by_id(order.id)
-        if open_orders:
-            time.sleep(1)
-
-        trading_client.close_position(symbol)
-        execution_status = f"SUBMITTED SELL {owned_shares} shares"
-        send_telegram_alert(
-            f"SELL {symbol}: {owned_shares} shares @ ${market_report['latest_close']:.2f}\n"
-            f"Reason: {decision['reason']}"
-        )
+        sold, execution_status = sell_position(symbol, open_orders, owned_shares)
+        if sold:
+            send_telegram_alert(
+                f"SELL {symbol}: {owned_shares} shares @ ${market_report['latest_close']:.2f}\n"
+                f"Reason: {decision['reason']}"
+            )
+        else:
+            send_telegram_alert(f"ACTION NEEDED: {symbol} SELL failed. {execution_status}")
     else:
         execution_status = f"NO ORDER: Action={action}, Owned={owned_shares}"
 
+    if override_note and override_note not in execution_status:
+        execution_status = f"{execution_status} [Gemini said {llm_action}; {override_note}]"
     print(f"Result: {execution_status}")
-    log_trade_decision(market_report, decision, execution_status)
+    log_trade_decision(market_report, {**decision, "action": action}, execution_status)
 
 
 def send_telegram_alert(message):
@@ -331,6 +352,14 @@ if __name__ == "__main__":
     stock_settings = load_supabase_stock_settings()
     watchlist = list(stock_settings.keys()) if stock_settings else DEFAULT_WATCHLIST
     skipped_stocks = []
+
+    market_open, market_message = check_market_open()
+    print(market_message)
+    if not market_open:
+        # Orders placed now would queue until the open and fill at an unknown
+        # price, with TP/SL computed from a stale close. Only send the summary.
+        send_telegram_alert(f"No trades this run: {market_message}")
+        watchlist = []
 
     for stock_symbol in watchlist:
         try:

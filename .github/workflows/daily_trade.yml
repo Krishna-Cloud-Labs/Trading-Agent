@@ -7,9 +7,20 @@ on:
     - cron: "37 14 * * 1-5" 
   workflow_dispatch: # Adds a manual "Run workflow" button so you can test anytime
 
+# Only one trading run at a time: a manual run queues behind a scheduled one
+# instead of both buying the same stocks.
+concurrency:
+  group: daily-paper-trader
+  cancel-in-progress: false
+
+# The job only needs to read the code.
+permissions:
+  contents: read
+
 jobs:
   run-trading-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Download project code
@@ -21,7 +32,11 @@ jobs:
           python-version: "3.12"
 
       - name: Install required libraries
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-dev.txt
+
+      # If any trading or risk rule test fails, stop here and place no orders.
+      - name: Run safety tests
+        run: python -m pytest -q tests
 
       - name: Run the trading agent
         env:
@@ -33,3 +48,14 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: python paper_trader.py
+
+      # The runner is deleted after each run, so keep the decision log as a
+      # downloadable artifact (Actions tab -> this run -> Artifacts).
+      - name: Save trade log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: trade-log-${{ github.run_id }}
+          path: trade_log.csv
+          if-no-files-found: ignore
+          retention-days: 90
