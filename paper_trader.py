@@ -17,6 +17,7 @@ from alpaca.trading.requests import (
 from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus, OrderClass
 from trading_agent import (
     GEMINI_MODELS,
+    RETRYABLE_STATUS_CODES,
     analyze_stock,
     build_trade_prompt,
     generate_with_retry,
@@ -183,21 +184,38 @@ def run_agent_for_stock(symbol, stock_settings):
 
     prompt = build_trade_prompt(market_report, news_headlines)
 
-    response = generate_with_retry(
-        ai_client,
-        prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": TradeDecision,
-        },
-    )
+    rules_only = False
+    try:
+        response = generate_with_retry(
+            ai_client,
+            prompt,
+            config={
+                "response_mime_type": "application/json",
+                "response_schema": TradeDecision,
+            },
+        )
+        decision = TradeDecision.model_validate_json(response.text).model_dump()
+    except errors.APIError as api_error:
+        if api_error.code not in RETRYABLE_STATUS_CODES:
+            raise  # e.g. bad API key: report it instead of trading blind
+        # Every free Gemini model is busy. Rules-only mode: the Python rules
+        # may still SELL to protect a position, but no BUY without Gemini's
+        # news check.
+        rules_only = True
+        decision = {
+            "action": "HOLD",
+            "risk_level": "MEDIUM",
+            "reason": f"Gemini unavailable (HTTP {api_error.code}); rules-only mode: sells allowed, buys skipped.",
+        }
+        print(f"::warning file=paper_trader.py::{symbol}: {decision['reason']}")
 
-    decision = TradeDecision.model_validate_json(response.text).model_dump()
     llm_action = decision["action"].upper()
     risk_level = decision["risk_level"].upper()
 
     # The Python rules decide; Gemini can only veto a BUY or add a protective SELL.
     action, override_note = final_action(llm_action, risk_level, market_report)
+    if rules_only and action == "HOLD" and override_note:
+        override_note = "BLOCKED: Gemini unavailable, buys need its news check"
 
     print(f"Agent Decision: {llm_action} (Risk: {risk_level}) -> Final: {action}")
     print(f"Reason: {decision['reason']}")
@@ -277,6 +295,7 @@ def run_agent_for_stock(symbol, stock_settings):
         execution_status = f"{execution_status} [Gemini said {llm_action}; {override_note}]"
     print(f"Result: {execution_status}")
     log_trade_decision(market_report, {**decision, "action": action}, execution_status)
+    return "rules_only" if rules_only else "ok"
 
 
 def send_telegram_alert(message):
@@ -352,6 +371,7 @@ if __name__ == "__main__":
     stock_settings = load_supabase_stock_settings()
     watchlist = list(stock_settings.keys()) if stock_settings else DEFAULT_WATCHLIST
     skipped_stocks = []
+    rules_only_stocks = []
 
     market_open, market_message = check_market_open()
     print(market_message)
@@ -363,7 +383,8 @@ if __name__ == "__main__":
 
     for stock_symbol in watchlist:
         try:
-            run_agent_for_stock(stock_symbol, stock_settings)
+            if run_agent_for_stock(stock_symbol, stock_settings) == "rules_only":
+                rules_only_stocks.append(stock_symbol)
         except errors.APIError as api_error:
             reason = f"Gemini API {api_error.code}: {api_error.message}"
             print(f"Error scanning {stock_symbol}: {reason}")
@@ -373,6 +394,12 @@ if __name__ == "__main__":
             skipped_stocks.append(f" - {stock_symbol}: {error}")
 
         time.sleep(5)
+
+    if rules_only_stocks:
+        send_telegram_alert(
+            "Gemini was busy for: " + ", ".join(rules_only_stocks)
+            + ". Ran rules-only (sells allowed, no new buys)."
+        )
 
     if skipped_stocks:
         alert_text = (
