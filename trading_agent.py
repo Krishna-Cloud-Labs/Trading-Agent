@@ -3,17 +3,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-import json
 import yfinance as yahoo_finance
 from get_stock_data import get_stock_indicators
 from sklearn.ensemble import RandomForestClassifier
 from google import genai
 from pydantic import BaseModel
+from typing import Literal
 
 # 1. Blueprint for the agent's structured reply
 class TradeDecision(BaseModel):
-    action: str       # Must be BUY, SELL, or HOLD
-    risk_level: str   # Must be LOW, MEDIUM, or HIGH
+    action: Literal["BUY", "SELL", "HOLD"]
+    risk_level: Literal["LOW", "MEDIUM", "HIGH"]
     reason: str       # Short plain-English explanation
 
 # 2. Tool 1: Gather today's indicators and Machine Learning probability
@@ -24,10 +24,15 @@ def analyze_stock(stock_symbol):
     stock_data["Volatility_10_Day"] = stock_data["Daily_Return"].rolling(window=10).std()
 
     stock_data["Next_Week_Close"] = stock_data["Close"].shift(-5)
-    stock_data["Target"] = (stock_data["Next_Week_Close"] > stock_data["Close"]).astype(int)
+    stock_data["Target"] = (stock_data["Next_Week_Close"] > stock_data["Close"]).astype("Int64")
 
     feature_columns = ["Daily_Return", "Trend_Ratio", "Relative_Strength_Index", "Volatility_10_Day"]
-    training_data = stock_data.dropna()
+    # The final five rows have no known forward return; never turn those
+    # missing labels into false/down labels or train on the latest row.
+    training_data = stock_data.iloc[:-5].dropna(subset=feature_columns + ["Target"]).copy()
+    training_data["Target"] = training_data["Target"].astype("int64")
+    if training_data.empty or stock_data[feature_columns].iloc[[-1]].isna().any(axis=None):
+        raise ValueError(f"Not enough valid price history to analyze {stock_symbol}")
 
     model = RandomForestClassifier(n_estimators=100, min_samples_split=50, random_state=42)
     model.fit(training_data[feature_columns], training_data["Target"])
@@ -118,7 +123,7 @@ if __name__ == "__main__":
     )
 
     # 7. Convert the agent's text reply into a Python dictionary and run the Risk Manager
-    agent_decision = json.loads(response.text)
+    agent_decision = TradeDecision.model_validate_json(response.text).model_dump()
     final_order = risk_manager_check(agent_decision, market_report["latest_close"])
 
     print("\nAgent Decision:", agent_decision)

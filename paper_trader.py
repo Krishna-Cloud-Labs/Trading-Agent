@@ -1,6 +1,5 @@
 import os
 import csv
-import json
 import time
 import random
 import requests
@@ -95,11 +94,10 @@ def load_supabase_stock_settings():
 
 
 def get_owned_shares(symbol):
-    try:
-        position = trading_client.get_open_position(symbol)
-        return float(position.qty)
-    except Exception:
-        return 0.0
+    # Listing positions returns an empty list when there is no position, while
+    # API failures propagate and stop this symbol's trade instead of assuming zero.
+    position = next((p for p in trading_client.get_all_positions() if p.symbol == symbol), None)
+    return float(position.qty) if position else 0.0
 
 
 def get_open_orders_for_symbol(symbol):
@@ -176,7 +174,7 @@ def run_agent_for_stock(symbol, stock_settings):
         },
     )
 
-    decision = json.loads(response.text)
+    decision = TradeDecision.model_validate_json(response.text).model_dump()
     action = decision["action"].upper()
     risk_level = decision["risk_level"].upper()
 
@@ -189,9 +187,30 @@ def run_agent_for_stock(symbol, stock_settings):
     elif action == "BUY" and risk_level == "HIGH":
         execution_status = "BLOCKED: Risk Manager stopped HIGH risk trade"
     elif action == "BUY" and owned_shares == 0:
-        max_spend = available_cash * 0.05
+        account_equity = float(account.equity)
+        positions = trading_client.get_all_positions()
+        held_value = sum(float(position.market_value) for position in positions)
+        all_open_orders = trading_client.get_orders(
+            filter=GetOrdersRequest(status=QueryOrderStatus.OPEN)
+        )
+        pending_buy_value = 0.0
+        has_unpriced_pending_buy = False
+        for order in all_open_orders:
+            if order.side != OrderSide.BUY:
+                continue
+            price = order.limit_price
+            if price is None:
+                has_unpriced_pending_buy = True
+                continue
+            pending_buy_value += float(order.qty or 0) * float(price)
+
+        # Keep total invested plus pending buy exposure at or below 20% of
+        # equity (four default symbols at 5% each), and cap each new symbol at 5%.
+        portfolio_room = account_equity * 0.20 - held_value - pending_buy_value
+        symbol_cap = account_equity * 0.05
+        max_spend = min(available_cash * 0.05, portfolio_room, symbol_cap)
         current_price = market_report["latest_close"]
-        shares_to_buy = int(max_spend // current_price)
+        shares_to_buy = 0 if has_unpriced_pending_buy else int(max(0, max_spend) // current_price)
 
         if shares_to_buy > 0:
             tp_pct, sl_pct = stock_settings.get(symbol, (10.0, 5.0))

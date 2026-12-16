@@ -2,9 +2,8 @@ name: Daily AI Paper Trader
 
 on:
   schedule:
-    # Runs Monday to Friday at 15:00 Coordinated Universal Time
-    # (10:00 AM Eastern Time / 8:30 PM Indian Standard Time)
-    #(8:07 PM IST / 9:37 AM EST)
+    # Runs Monday to Friday at 14:37 UTC (20:07 IST).
+    # Eastern time is 09:37 during standard time and 10:37 during daylight time.
     - cron: "37 14 * * 1-5" 
   workflow_dispatch: # Adds a manual "Run workflow" button so you can test anytime
 

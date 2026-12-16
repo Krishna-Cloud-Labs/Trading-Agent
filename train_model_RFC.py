@@ -14,8 +14,10 @@ stock_data["Volatility_10_Day"] = stock_data["Daily_Return"].rolling(window=10).
 
 # 2. UPGRADE 1: Predict 5 trading days ahead (1 full week) instead of 1 day
 stock_data["Next_Week_Close"] = stock_data["Close"].shift(-5)
-stock_data["Target"] = (stock_data["Next_Week_Close"] > stock_data["Close"]).astype(int)
-stock_data = stock_data.dropna()
+stock_data["Target"] = (stock_data["Next_Week_Close"] > stock_data["Close"]).astype("Int64")
+# Drop the final five observations because their five-day outcomes are unknown.
+stock_data = stock_data.iloc[:-5].dropna().copy()
+stock_data["Target"] = stock_data["Target"].astype("int64")
 
 # 3. Split strictly by time (80% training, 20% testing)
 feature_columns = ["Daily_Return", "Trend_Ratio", "Relative_Strength_Index", "Volatility_10_Day"]

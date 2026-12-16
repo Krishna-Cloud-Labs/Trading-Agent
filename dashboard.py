@@ -3,7 +3,6 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 from dotenv import load_dotenv
-import json
 from trading_agent import analyze_stock, get_recent_headlines, TradeDecision
 from paper_trader import ai_client, generate_with_retry
 from alpaca.trading.client import TradingClient
@@ -128,7 +127,7 @@ if ticker:
                     "response_schema": TradeDecision,
                 },
             )
-            decision = json.loads(response.text)
+            decision = TradeDecision.model_validate_json(response.text).model_dump()
 
         c1, c2, c3 = st.columns(3)
         c1.metric("Agent Decision", decision["action"])
