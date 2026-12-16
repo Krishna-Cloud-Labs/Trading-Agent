@@ -4,7 +4,12 @@ on:
   schedule:
     # Runs Monday to Friday at 14:37 UTC (20:07 IST).
     # Eastern time is 09:37 during standard time and 10:37 during daylight time.
-    - cron: "37 14 * * 1-5" 
+    - cron: "37 14 * * 1-5"
+    # Backup run 2 hours later (16:37 UTC = 22:07 IST; 11:37 ET in winter,
+    # 12:37 ET in summer, both during market hours). GitHub sometimes delays
+    # or skips scheduled runs. If both run, the bot does not buy a stock it
+    # already owns or has a pending order for.
+    - cron: "37 16 * * 1-5"
   workflow_dispatch: # Adds a manual "Run workflow" button so you can test anytime
 
 # Only one trading run at a time: a manual run queues behind a scheduled one
