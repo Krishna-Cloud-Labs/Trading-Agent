@@ -14,10 +14,14 @@ from pydantic import BaseModel
 from typing import Literal
 from risk_rules import BUY_MIN_PROBABILITY, RSI_OVERBOUGHT, SELL_MAX_PROBABILITY
 
-# Tried in order. Both IDs checked against public Gemini docs/listings on 2026-12-16.
+# Tried in order. Each model has its own free-tier quota, so when one is busy
+# at peak time the next often is not. All four are listed as free on the
+# Gemini API pricing page (checked 2026-12-16).
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
 ]
 
 RETRYABLE_STATUS_CODES = {429, 500, 503, 504}

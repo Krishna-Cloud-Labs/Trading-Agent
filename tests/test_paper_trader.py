@@ -211,3 +211,67 @@ def test_daily_loss_limit_blocks_buy_but_not_sell(setup):
     setup(probability=30.0, rsi=50.0, gemini_action="SELL", client=client)
     paper_trader.run_agent_for_stock("AAPL", {})
     assert client.closed == ["AAPL"]
+
+
+# --- free-tier fallback: all Gemini models busy -> rules-only ----------------
+
+from google.genai import errors as genai_errors  # noqa: E402
+
+
+def gemini_fails(code):
+    def _raise(*args, **kwargs):
+        raise genai_errors.APIError(code, {"error": {"code": code, "message": "busy"}})
+    return _raise
+
+
+def test_gemini_busy_still_sells_by_rules(setup, monkeypatch):
+    client = holding(FakeTradingClient(open_orders=exit_orders()))
+    setup(probability=30.0, rsi=50.0, gemini_action="HOLD", client=client)
+    monkeypatch.setattr(paper_trader, "generate_with_retry", gemini_fails(429))
+    monkeypatch.setattr(paper_trader.time, "sleep", lambda s: None)
+    assert paper_trader.run_agent_for_stock("AAPL", {}) == "rules_only"
+    assert client.closed == ["AAPL"]
+
+
+def test_gemini_busy_never_buys(setup, monkeypatch, tmp_path):
+    client = setup(probability=80.0, rsi=40.0, gemini_action="BUY")
+    monkeypatch.setattr(paper_trader, "generate_with_retry", gemini_fails(503))
+    assert paper_trader.run_agent_for_stock("AAPL", {}) == "rules_only"
+    assert client.submitted == []
+    assert "Gemini unavailable" in (tmp_path / "trade_log.csv").read_text()
+
+
+def test_gemini_auth_error_is_not_hidden(setup, monkeypatch):
+    client = setup(probability=30.0, rsi=50.0, gemini_action="HOLD")
+    monkeypatch.setattr(paper_trader, "generate_with_retry", gemini_fails(400))
+    with pytest.raises(genai_errors.APIError):
+        paper_trader.run_agent_for_stock("AAPL", {})
+    assert client.closed == [] and client.submitted == []
+
+
+def test_gemini_ok_returns_ok(setup):
+    setup(probability=50.0, rsi=50.0, gemini_action="HOLD")
+    assert paper_trader.run_agent_for_stock("AAPL", {}) == "ok"
+
+
+def test_backup_list_has_several_free_models():
+    from trading_agent import GEMINI_MODELS
+    assert len(GEMINI_MODELS) >= 3 and len(set(GEMINI_MODELS)) == len(GEMINI_MODELS)
+
+
+def test_retry_moves_to_next_free_model(monkeypatch):
+    import trading_agent
+    monkeypatch.setattr(trading_agent.time, "sleep", lambda s: None)
+    calls = []
+
+    class Models:
+        def generate_content(self, model, contents, config=None):
+            calls.append(model)
+            if model == "busy-model":
+                raise genai_errors.APIError(429, {"error": {"code": 429, "message": "busy"}})
+            return SimpleNamespace(text="ok")
+
+    client = SimpleNamespace(models=Models())
+    result = trading_agent.generate_with_retry(client, "p", models=["busy-model", "free-model"])
+    assert result.text == "ok"
+    assert calls == ["busy-model"] * 3 + ["free-model"]
