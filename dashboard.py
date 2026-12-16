@@ -3,8 +3,15 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 from dotenv import load_dotenv
-from trading_agent import analyze_stock, get_recent_headlines, TradeDecision
-from paper_trader import ai_client, generate_with_retry
+from google import genai
+from trading_agent import (
+    analyze_stock,
+    build_trade_prompt,
+    generate_with_retry,
+    get_recent_headlines,
+    TradeDecision,
+)
+from risk_rules import final_action, is_valid_symbol
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import GetOrdersRequest
 from alpaca.trading.enums import QueryOrderStatus
@@ -14,7 +21,7 @@ load_dotenv()
 
 st.set_page_config(page_title="AI Paper Trading Dashboard", layout="wide")
 st.title("AI Paper Trading Dashboard (V1)")
-st.caption("Live Alpaca Paper Account • Automated Watchlist: AAPL, MSFT, NVDA, GOOGL")
+st.caption("Live Alpaca Paper Account • The bot's watchlist is managed on the Stock Settings page")
 
 # Initialize Alpaca client
 api_key = os.getenv("ALPACA_API_KEY")
@@ -86,54 +93,48 @@ st.divider()
 st.subheader("Watchlist & Quick Price Check")
 ticker = st.text_input("Enter a stock ticker to inspect (e.g., AAPL, MSFT, NVDA, GOOGL):", value="AAPL").upper().strip()
 
-if ticker:
+if ticker and not is_valid_symbol(ticker):
+    st.error("Ticker must be 1-10 characters: letters, digits, periods or hyphens.")
+elif ticker:
     data = yf.download(ticker, period="3mo", progress=False)
-    if not data.empty:
+    if data.empty:
+        st.warning(f"No data found for {ticker}.")
+    else:
         # Handle multi-index columns if returned by yfinance
         close_prices = data["Close"][ticker] if isinstance(data.columns, pd.MultiIndex) else data["Close"]
         st.line_chart(close_prices)
 
-    if st.button(f"Run AI + ML Analyzer on {ticker}", type="primary"):
-        with st.spinner(f"Running ML model and Gemini news analysis for {ticker}..."):
-            report = analyze_stock(ticker)
-            news_headlines = get_recent_headlines(ticker)
+        if st.button(f"Run AI + ML Analyzer on {ticker}", type="primary"):
+            gemini_key = os.getenv("GEMINI_API_KEY")
+            if not gemini_key:
+                st.error("Missing GEMINI_API_KEY. Add it to .env locally or Streamlit Secrets in the cloud.")
+                st.stop()
+            try:
+                with st.spinner(f"Running ML model and Gemini news analysis for {ticker}..."):
+                    report = analyze_stock(ticker)
+                    news_headlines = get_recent_headlines(ticker)
+                    response = generate_with_retry(
+                        genai.Client(api_key=gemini_key),
+                        build_trade_prompt(report, news_headlines),
+                        config={
+                            "response_mime_type": "application/json",
+                            "response_schema": TradeDecision,
+                        },
+                    )
+                    decision = TradeDecision.model_validate_json(response.text).model_dump()
+            except Exception as exc:
+                st.error(f"Analysis failed for {ticker}: {type(exc).__name__}. Check the logs for details.")
+                st.stop()
 
-            prompt = f"""
-            You are a disciplined stock trading agent. Review this live market report and recent news headlines, then decide whether to BUY, SELL, or HOLD.
+            # Show what the bot itself would do after the Python rules.
+            bot_action, override_note = final_action(decision["action"], decision["risk_level"], report)
 
-            Market Report:
-            - Stock: {report['symbol']}
-            - Latest Closing Price: ${report['latest_close']}
-            - 20-Day Fast Average: ${report['fast_average']}
-            - 50-Day Slow Average: ${report['slow_average']}
-            - Relative Strength Index (0 to 100): {report['relative_strength_index']}
-            - Machine Learning 5-Day Up Probability: {report['ml_up_probability']}%
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Gemini Decision", decision["action"])
+            c2.metric("Bot Action (after rules)", bot_action)
+            c3.metric("Risk Level", decision["risk_level"])
+            c4.metric("ML 5-Day Up Probability", f"{report['ml_up_probability']:.1f}%")
 
-            Recent News Headlines:
-            {news_headlines}
-
-            Rules:
-            - Recommend BUY only if the Machine Learning probability is 55% or higher, the Relative Strength Index is below 70, AND the news headlines do not show a major crisis.
-            - Recommend SELL if the Machine Learning probability is 45% or lower.
-            - Otherwise, recommend HOLD.
-            - Set risk_level to LOW, MEDIUM, or HIGH.
-            """
-
-            response = generate_with_retry(
-                ai_client,
-                prompt,
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": TradeDecision,
-                },
-            )
-            decision = TradeDecision.model_validate_json(response.text).model_dump()
-
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Agent Decision", decision["action"])
-        c2.metric("Risk Level", decision["risk_level"])
-        c3.metric("ML 5-Day Up Probability", f"{report['ml_up_probability']:.1f}%")
-
-        st.info(f"**Gemini Reasoning:** {decision['reason']}")
-    else:
-        st.warning(f"No data found for {ticker}.")
+            st.info(f"**Gemini Reasoning:** {decision['reason']}")
+            if override_note:
+                st.caption(f"Rule override: {override_note}")
