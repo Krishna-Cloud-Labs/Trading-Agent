@@ -1,0 +1,58 @@
+name: Telegram commands
+
+# Answers /status, /positions, /settings, /pause, /resume and /help sent to
+# the bot in Telegram. The trading bot only runs once a weekday, so this
+# checks for new commands every 15 minutes, replies, and exits. The trading
+# run also checks for commands before it trades.
+#
+# GitHub often runs schedules late. For faster replies, point a cron-job.org
+# job at this workflow's "Run workflow" (workflow_dispatch) every 5 minutes,
+# the same way the daily trading run is triggered.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      register_menu:
+        description: "Also add the commands to Telegram's / menu (only needed once)"
+        type: boolean
+        default: false
+
+# One check at a time, so two checks never answer the same command. Separate from the
+# trading run's group, so a waiting check can never replace a waiting trade.
+concurrency:
+  group: telegram-commands
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  answer-commands:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-telegram.txt
+      - run: pip install -r requirements-telegram.txt
+      - name: Register the command menu
+        if: ${{ inputs.register_menu }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: python telegram_bot.py --register-commands
+      # Read-only on the Alpaca paper account; only /pause and /resume write
+      # (to the Supabase bot_control table). This repo's logs are public, so
+      # the script prints only command names, never account numbers.
+      - name: Answer waiting commands
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python telegram_bot.py

@@ -1,0 +1,8 @@
+# Only what the Telegram commands workflow needs (installs in seconds).
+# The -c line keeps every version the same as in requirements.txt.
+-c requirements.txt
+alpaca-py
+python-dotenv
+requests
+supabase
+tzdata
