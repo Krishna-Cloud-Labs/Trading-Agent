@@ -36,6 +36,7 @@ from risk_rules import (
 )
 import telegram_bot
 from telegram_bot import PAUSE_ALL, PAUSE_BUYS, ControlStore, CommandContext
+from trade_history import save_decision, sync_trade_history
 
 # 1. Load secret keys and connect to Alpaca (Paper Mode), Gemini, and Supabase
 load_dotenv()
@@ -308,7 +309,9 @@ def run_agent_for_stock(symbol, stock_settings, buys_paused=False):
     if override_note and override_note not in execution_status:
         execution_status = f"{execution_status} [Gemini said {llm_action}; {override_note}]"
     print(f"Result: {execution_status}")
-    log_trade_decision(market_report, {**decision, "action": action}, execution_status)
+    final_decision = {**decision, "action": action}
+    log_trade_decision(market_report, final_decision, execution_status)
+    save_decision(supabase, market_report, final_decision, execution_status)
     return "rules_only" if rules_only else "ok"
 
 
@@ -456,6 +459,13 @@ if __name__ == "__main__":
         run_summary += f", {len(skipped_stocks)} skipped"
     control_store.record_run(run_summary)
 
+    # Keep the full trade history (fills, including bracket take-profits and
+    # stop-losses that filled between runs) and today's account value.
+    try:
+        sync_trade_history(trading_client, supabase)
+    except Exception as error:
+        print(f"::warning file=paper_trader.py::Trade history sync failed ({error})")
+
     send_daily_portfolio_summary()
 
-    print("\nWatchlist scan complete! All decisions logged to trade_log.csv.")
+    print("\nWatchlist scan complete! All decisions logged to trade_log.csv (and Supabase when configured).")

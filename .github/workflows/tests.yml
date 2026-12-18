@@ -1,11 +1,9 @@
 name: Tests
 
-# Runs the safety tests on every pushed branch, so a change can be checked
-# before it reaches main. No secrets, no orders, no messages.
+# Runs the safety tests on every pushed branch, with no secrets and no
+# orders, so a change can be checked before it is merged.
 on:
   push:
-    branches-ignore:
-      - main
   workflow_dispatch:
 
 permissions:
