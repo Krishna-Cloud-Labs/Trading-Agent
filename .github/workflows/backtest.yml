@@ -1,0 +1,66 @@
+name: Backtest trading strategy
+
+# Replays the bot's rules (risk_rules.py) on real Yahoo prices, with and
+# without the ML gate, against buy-and-hold. Read-only: no secrets, no
+# orders. Runs on pull requests that touch the strategy, and from the
+# Actions tab with your own take-profit / stop-loss.
+on:
+  pull_request:
+    paths:
+      - "backtest_strategy.py"
+      - "risk_rules.py"
+      - "model_evaluation.py"
+      - "get_stock_data.py"
+      - ".github/workflows/backtest.yml"
+  workflow_dispatch:
+    inputs:
+      period:
+        description: "Price history to download (the first ~2 years train the model)"
+        default: "10y"
+      take_profit:
+        description: "Take-profit %"
+        default: "10"
+      stop_loss:
+        description: "Stop-loss %"
+        default: "5"
+      symbols:
+        description: "Stocks, separated by spaces"
+        default: "AAPL MSFT NVDA GOOGL"
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q tests
+      - name: Backtest on real prices
+        env:
+          PERIOD: ${{ inputs.period || '10y' }}
+          TAKE_PROFIT: ${{ inputs.take_profit || '10' }}
+          STOP_LOSS: ${{ inputs.stop_loss || '5' }}
+          SYMBOLS: ${{ inputs.symbols || 'AAPL MSFT NVDA GOOGL' }}
+        # SYMBOLS is split into words on purpose.
+        run: |
+          python backtest_strategy.py --period "$PERIOD" --take-profit "$TAKE_PROFIT" \
+            --stop-loss "$STOP_LOSS" --symbols $SYMBOLS --grid --trades-csv backtest_trades.csv \
+            | tee backtest.txt
+      - name: Add the report to the run summary
+        if: always()
+        run: |
+          { echo '```'; cat backtest.txt 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save every simulated trade
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: backtest-trades-${{ github.run_id }}
+          path: backtest_trades.csv
+          if-no-files-found: ignore
+          retention-days: 30

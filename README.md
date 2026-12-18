@@ -60,7 +60,19 @@ python -m pytest -q tests      # safety tests, no network or real keys needed
 streamlit run dashboard.py     # dashboard
 python paper_trader.py         # one bot run against the paper account
 python train_model_RFC.py MSFT # walk-forward report for one stock, by test period
+python backtest_strategy.py    # replay the bot's rules on 10 years of prices (needs Yahoo)
 ```
+
+### Backtest
+
+`backtest_strategy.py` replays the bot's own rules from `risk_rules.py` (signals, sizing caps,
+daily loss limit, take-profit / stop-loss brackets) on one $100,000 paper account and compares:
+the bot as it runs (with the ML gate), the same rules without the gate, brackets only (no ML,
+buy when RSI < 70), and buy-and-hold with 100% and with 20% of the account (the bot's cap on
+invested money). ML probabilities are out of sample. Gemini is not simulated: it is assumed
+to agree with every rule BUY, so real buys can only be fewer. Yahoo is blocked in cloud sessions,
+so run it from the Actions tab ("Backtest trading strategy"); the report is in the run summary
+and every trade is in the `backtest-trades` artifact.
 
 ## Safety notes
 
