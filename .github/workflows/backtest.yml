@@ -1,7 +1,7 @@
 name: Backtest trading strategy
 
 # Replays the bot's rules (risk_rules.py) on real Yahoo prices, with and
-# without the ML gate, against buy-and-hold. Read-only: no secrets, no
+# without the ML gate, plus longer-holding trend rules, against buy-and-hold. Read-only: no secrets, no
 # orders. Runs on pull requests that touch the strategy, and from the
 # Actions tab with your own take-profit / stop-loss.
 on:
@@ -23,6 +23,9 @@ on:
       stop_loss:
         description: "Stop-loss %"
         default: "5"
+      trailing_stop:
+        description: "Trailing stop % for the trend_20_over_50_trailing rule"
+        default: "15"
       symbols:
         description: "Stocks, separated by spaces"
         default: "AAPL MSFT NVDA GOOGL"
@@ -46,11 +49,12 @@ jobs:
           PERIOD: ${{ inputs.period || '10y' }}
           TAKE_PROFIT: ${{ inputs.take_profit || '10' }}
           STOP_LOSS: ${{ inputs.stop_loss || '5' }}
+          TRAILING_STOP: ${{ inputs.trailing_stop || '15' }}
           SYMBOLS: ${{ inputs.symbols || 'AAPL MSFT NVDA GOOGL' }}
         # SYMBOLS is split into words on purpose.
         run: |
           python backtest_strategy.py --period "$PERIOD" --take-profit "$TAKE_PROFIT" \
-            --stop-loss "$STOP_LOSS" --symbols $SYMBOLS --grid --trades-csv backtest_trades.csv \
+            --stop-loss "$STOP_LOSS" --trailing-stop "$TRAILING_STOP" --symbols $SYMBOLS --grid --trades-csv backtest_trades.csv \
             | tee backtest.txt
       - name: Add the report to the run summary
         if: always()
