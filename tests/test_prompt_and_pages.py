@@ -9,6 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORT = {
     "symbol": "AAPL", "latest_close": 100.0, "fast_average": 99.0, "slow_average": 95.0,
     "relative_strength_index": 50.0, "ml_up_probability": 60.0,
+    "ml_walk_forward_accuracy": 58.2, "ml_baseline_accuracy": 56.0, "ml_beats_baseline": True,
 }
 
 

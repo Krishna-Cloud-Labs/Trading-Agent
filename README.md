@@ -12,9 +12,14 @@ technical indicators, a RandomForest model and Gemini news analysis, plus a Stre
 3. If Alpaca's market clock says the market is closed, no orders are placed.
 4. For each stock, `trading_agent.analyze_stock` downloads 5 years of prices (yfinance),
    computes 20/50-day averages and RSI, and trains a RandomForest for a 5-day up probability.
+   Before trusting it, `model_evaluation.py` runs a walk-forward test: train on the past,
+   score on the next 3 months, step forward, repeat (with a 5-day gap so no training answer
+   uses a test-period price). The model must beat always guessing "the stock goes up" by at
+   least 3 percentage points overall and in at least half of the test periods.
 5. Gemini reviews the numbers and recent headlines and returns BUY / SELL / HOLD with a risk level.
 6. **`risk_rules.py` has the final say** (Gemini can only veto a buy or ask for a protective sell):
-   - BUY only if ML probability ≥ 55%, RSI < 70, Gemini agrees and risk is not HIGH
+   - BUY only if the ML model beats the "stock goes up" baseline, ML probability ≥ 55%,
+     RSI < 70, Gemini agrees and risk is not HIGH
    - SELL if ML probability ≤ 45%
    - Max 5% of equity per new stock, 5% of cash per buy, 20% of equity invested in total
    - No new buys once the account is down 3% or more today
@@ -54,6 +59,7 @@ The same names go in GitHub Actions secrets and Streamlit Secrets.
 python -m pytest -q tests      # safety tests, no network or real keys needed
 streamlit run dashboard.py     # dashboard
 python paper_trader.py         # one bot run against the paper account
+python train_model_RFC.py MSFT # walk-forward report for one stock, by test period
 ```
 
 ## Safety notes
