@@ -135,6 +135,12 @@ elif ticker:
             c3.metric("Risk Level", decision["risk_level"])
             c4.metric("ML 5-Day Up Probability", f"{report['ml_up_probability']:.1f}%")
 
+            st.caption(
+                f"ML track record (walk-forward, {report['ml_folds_tested']} test periods): "
+                f"right {report['ml_walk_forward_accuracy']}% of the time vs "
+                f"{report['ml_baseline_accuracy']}% for always guessing \"up\". "
+                + ("Beats the baseline." if report["ml_beats_baseline"] else "Does NOT beat the baseline, so the bot will not buy on it.")
+            )
             st.info(f"**Gemini Reasoning:** {decision['reason']}")
             if override_note:
                 st.caption(f"Rule override: {override_note}")

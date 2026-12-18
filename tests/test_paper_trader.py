@@ -51,11 +51,13 @@ def gemini_says(action, risk="LOW"):
 
 @pytest.fixture
 def setup(monkeypatch, tmp_path):
-    def _setup(probability, rsi, gemini_action, risk="LOW", client=None):
+    def _setup(probability, rsi, gemini_action, risk="LOW", client=None, beats_baseline=True):
         client = client or FakeTradingClient()
         report = {
             "symbol": "AAPL", "latest_close": 100.0, "fast_average": 99.0,
             "slow_average": 95.0, "relative_strength_index": rsi, "ml_up_probability": probability,
+            "ml_walk_forward_accuracy": 60.0, "ml_baseline_accuracy": 55.0,
+            "ml_folds_won": 6, "ml_folds_tested": 10, "ml_beats_baseline": beats_baseline,
         }
         monkeypatch.setattr(paper_trader, "trading_client", client)
         monkeypatch.setattr(paper_trader, "analyze_stock", lambda symbol: report)
@@ -87,6 +89,15 @@ def test_valid_buy_submits_bracket_with_caps(setup):
     assert order.qty == 50  # 5% of 100k at $100
     assert order.take_profit.limit_price == 110.0
     assert order.stop_loss.stop_price == 95.0
+
+
+def test_buy_blocked_when_model_does_not_beat_baseline(setup):
+    client = setup(probability=70.0, rsi=50.0, gemini_action="BUY", beats_baseline=False)
+    paper_trader.run_agent_for_stock("AAPL", {})
+    assert client.submitted == []
+    with open("trade_log.csv") as log:
+        text = log.read()
+    assert "ML_Beats_Baseline" in text and "does not beat" in text
 
 
 def test_high_risk_buy_blocked(setup):

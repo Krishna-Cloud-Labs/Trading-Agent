@@ -152,6 +152,7 @@ def log_trade_decision(market_report, decision, execution_status, filename="trad
             writer.writerow([
                 "Timestamp", "Symbol", "Price", "ML_Up_Probability",
                 "Action", "Risk_Level", "Execution_Status", "Reason",
+                "ML_Walk_Forward_Accuracy", "ML_Baseline_Accuracy", "ML_Beats_Baseline",
             ])
         writer.writerow([
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -162,6 +163,9 @@ def log_trade_decision(market_report, decision, execution_status, filename="trad
             decision["risk_level"],
             execution_status,
             decision["reason"],
+            market_report.get("ml_walk_forward_accuracy"),
+            market_report.get("ml_baseline_accuracy"),
+            market_report.get("ml_beats_baseline"),
         ])
 
 
@@ -176,6 +180,12 @@ def run_agent_for_stock(symbol, stock_settings):
 
     market_report = analyze_stock(symbol)
     news_headlines = get_recent_headlines(symbol)
+    print(
+        f"ML walk-forward check: {market_report.get('ml_walk_forward_accuracy')}% right vs "
+        f"{market_report.get('ml_baseline_accuracy')}% for always 'up', won "
+        f"{market_report.get('ml_folds_won')}/{market_report.get('ml_folds_tested')} test periods -> "
+        f"{'beats' if market_report.get('ml_beats_baseline') is True else 'does NOT beat'} baseline"
+    )
 
     print(
         f"Cash Available: ${available_cash:,.2f} | Owned ({symbol}): {owned_shares} | "

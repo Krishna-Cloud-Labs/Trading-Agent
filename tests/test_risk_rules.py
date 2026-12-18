@@ -17,8 +17,9 @@ from risk_rules import (  # noqa: E402
 )
 
 
-def report(probability, rsi=50.0):
-    return {"ml_up_probability": probability, "relative_strength_index": rsi}
+def report(probability, rsi=50.0, beats_baseline=True):
+    return {"ml_up_probability": probability, "relative_strength_index": rsi,
+            "ml_beats_baseline": beats_baseline}
 
 
 # --- rule_signal -----------------------------------------------------------
@@ -179,3 +180,25 @@ def test_parse_stock_settings_empty():
 ])
 def test_daily_loss_exceeded(equity, last_equity, expected):
     assert daily_loss_exceeded(equity, last_equity) is expected
+
+
+# --- ML model must beat the "stock goes up" baseline before any BUY ---------
+
+@pytest.mark.parametrize("beats_baseline", [False, None, "yes", 1])
+def test_buy_needs_model_that_beats_baseline(beats_baseline):
+    untrusted = report(70.0, beats_baseline=beats_baseline)
+    assert rule_signal(untrusted) == "HOLD"
+    action, note = final_action("BUY", "LOW", untrusted)
+    assert action == "HOLD" and note.startswith("BLOCKED") and "baseline" in note
+
+
+def test_missing_baseline_result_blocks_buy():
+    action, _ = final_action("BUY", "LOW", {"ml_up_probability": 70.0, "relative_strength_index": 50.0})
+    assert action == "HOLD"
+
+
+def test_untrusted_model_still_allows_sells():
+    assert rule_signal(report(30.0, beats_baseline=False)) == "SELL"
+    # Gemini's protective sell is kept even when the buy is blocked.
+    assert final_action("SELL", "HIGH", report(70.0, beats_baseline=False))[0] == "SELL"
+    assert final_action("HOLD", "LOW", report(50.0, beats_baseline=False)) == ("HOLD", None)

@@ -30,8 +30,15 @@ def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def rule_signal(market_report):
-    """Return BUY, SELL or HOLD from the indicators alone."""
+def ml_model_trusted(market_report):
+    """True only if the walk-forward check says the model beats "stock goes up".
+
+    Fails safe: a missing or unreadable result counts as not trusted.
+    """
+    return market_report.get("ml_beats_baseline") is True
+
+
+def _indicator_signal(market_report):
     probability = market_report.get("ml_up_probability")
     rsi = market_report.get("relative_strength_index")
     if not _is_number(probability):
@@ -43,6 +50,18 @@ def rule_signal(market_report):
     return "HOLD"
 
 
+def rule_signal(market_report):
+    """Return BUY, SELL or HOLD from the indicators alone.
+
+    A BUY also needs a model that beats the "stock goes up" baseline out of
+    sample. Sells stay allowed, since they only reduce risk.
+    """
+    signal = _indicator_signal(market_report)
+    if signal == "BUY" and not ml_model_trusted(market_report):
+        return "HOLD"
+    return signal
+
+
 def final_action(llm_action, llm_risk_level, market_report):
     """Combine the rules with Gemini's advice.
 
@@ -51,6 +70,8 @@ def final_action(llm_action, llm_risk_level, market_report):
     llm_action = (llm_action or "").upper()
     llm_risk_level = (llm_risk_level or "").upper()
     rule = rule_signal(market_report)
+    if rule == "HOLD" and llm_action != "SELL" and _indicator_signal(market_report) == "BUY":
+        return "HOLD", "BLOCKED: ML model does not beat the 'stock goes up' baseline"
 
     if rule == "SELL":
         return "SELL", None if llm_action == "SELL" else "Rules require SELL (ML probability at or below threshold)"
