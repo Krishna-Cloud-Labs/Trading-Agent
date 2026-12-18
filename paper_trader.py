@@ -19,6 +19,7 @@ from trading_agent import (
     GEMINI_MODELS,
     RETRYABLE_STATUS_CODES,
     analyze_stock,
+    analyze_stocks,
     build_trade_prompt,
     generate_with_retry,
     get_recent_headlines,
@@ -153,6 +154,7 @@ def log_trade_decision(market_report, decision, execution_status, filename="trad
                 "Timestamp", "Symbol", "Price", "ML_Up_Probability",
                 "Action", "Risk_Level", "Execution_Status", "Reason",
                 "ML_Walk_Forward_Accuracy", "ML_Baseline_Accuracy", "ML_Beats_Baseline",
+                "ML_Setup",
             ])
         writer.writerow([
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -166,11 +168,12 @@ def log_trade_decision(market_report, decision, execution_status, filename="trad
             market_report.get("ml_walk_forward_accuracy"),
             market_report.get("ml_baseline_accuracy"),
             market_report.get("ml_beats_baseline"),
+            market_report.get("ml_setup"),
         ])
 
 
 # 3. Main function that analyzes and trades a single stock
-def run_agent_for_stock(symbol, stock_settings):
+def run_agent_for_stock(symbol, stock_settings, market_report=None):
     print(f"\n--- Scanning {symbol} ---")
     account = trading_client.get_account()
     available_cash = float(account.cash)
@@ -178,11 +181,14 @@ def run_agent_for_stock(symbol, stock_settings):
     open_orders = get_open_orders_for_symbol(symbol)
     has_pending_buy = any(order.side == OrderSide.BUY for order in open_orders)
 
-    market_report = analyze_stock(symbol)
+    if market_report is None:
+        market_report = analyze_stock(symbol)
+    elif isinstance(market_report, Exception):
+        raise market_report
     news_headlines = get_recent_headlines(symbol)
     print(
         f"ML walk-forward check: {market_report.get('ml_walk_forward_accuracy')}% right vs "
-        f"{market_report.get('ml_baseline_accuracy')}% for always 'up', won "
+        f"{market_report.get('ml_baseline_accuracy')}% baseline, won "
         f"{market_report.get('ml_folds_won')}/{market_report.get('ml_folds_tested')} test periods -> "
         f"{'beats' if market_report.get('ml_beats_baseline') is True else 'does NOT beat'} baseline"
     )
@@ -391,9 +397,17 @@ if __name__ == "__main__":
         send_telegram_alert(f"No trades this run: {market_message}")
         watchlist = []
 
+    # One download of SPY and, for a pooled model, one model for all stocks.
+    reports = {}
+    if watchlist:
+        try:
+            reports = analyze_stocks(watchlist)
+        except Exception as error:  # e.g. SPY download failed: report each stock below
+            reports = {symbol: error for symbol in watchlist}
+
     for stock_symbol in watchlist:
         try:
-            if run_agent_for_stock(stock_symbol, stock_settings) == "rules_only":
+            if run_agent_for_stock(stock_symbol, stock_settings, reports.get(stock_symbol)) == "rules_only":
                 rules_only_stocks.append(stock_symbol)
         except errors.APIError as api_error:
             reason = f"Gemini API {api_error.code}: {api_error.message}"

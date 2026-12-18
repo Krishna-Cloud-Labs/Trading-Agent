@@ -110,3 +110,69 @@ def test_analyze_stock_reports_walk_forward_check(monkeypatch):
     assert 0 <= report["ml_walk_forward_accuracy"] <= 100
     assert 0 <= report["ml_baseline_accuracy"] <= 100
     assert isinstance(report["ml_beats_baseline"], bool)
+
+
+def market_and_stock(n_rows=900):
+    return me.add_features_and_target(price_data(n_rows, seed=1), price_data(n_rows, seed=2)), price_data(n_rows, seed=2)
+
+
+def test_beats_market_target_compares_five_day_returns():
+    data, market = market_and_stock()
+    market = market.reindex(data.index)
+    i = 100
+    stock_return = data["Close"].iloc[i + me.HORIZON_DAYS] / data["Close"].iloc[i] - 1
+    market_return = market["Close"].iloc[i + me.HORIZON_DAYS] / market["Close"].iloc[i] - 1
+    assert data[me.BEATS_MARKET_TARGET].iloc[i] == int(stock_return > market_return)
+    assert data[me.BEATS_MARKET_TARGET].iloc[-me.HORIZON_DAYS:].isna().all()
+    # Market inputs only use the past: changing future market prices leaves them alone.
+    changed = market.copy()
+    changed.loc[changed.index[i + 1]:, "Close"] *= 2
+    again = me.add_features_and_target(price_data(900, seed=1), changed)
+    for column in me.MARKET_FEATURES:
+        assert again[column].iloc[i] == pytest.approx(data[column].iloc[i], nan_ok=True)
+
+
+def test_pooled_walk_forward_cuts_every_stock_at_the_same_dates():
+    """Pooled training never uses a test-window price of any stock."""
+    _, market = market_and_stock()
+    prepared = {s: me.add_features_and_target(price_data(900, seed=k), market) for k, s in enumerate("ABC")}
+    rows = me.pooled_rows(prepared, me.MARKET_FEATURES, me.BEATS_MARKET_TARGET)
+    FixedModel.trained_on = []
+    predictions = me.walk_forward_predictions(rows, lambda: FixedModel(0.6), me.MARKET_FEATURES,
+                                              me.BEATS_MARKET_TARGET, min_train=300, test_size=60)
+    dates = rows.index.unique().sort_values()
+    for fold, trained in zip(sorted(predictions["Fold"].unique()), FixedModel.trained_on):
+        first_test = predictions[predictions["Fold"] == fold].index.min()
+        gap = dates.get_loc(first_test) - dates.get_loc(trained.max())
+        assert gap > me.HORIZON_DAYS
+    assert set(predictions["Symbol"]) == set("ABC")
+    # Every stock is tested on the same dates.
+    tested = predictions.groupby("Symbol").apply(lambda r: tuple(r.index))
+    assert len(set(tested)) == 1
+
+
+@pytest.mark.parametrize("name", list(me.SETUPS))
+def test_every_setup_runs_and_scores_each_stock(name):
+    _, market = market_and_stock(1000)
+    prepared = {s: me.add_features_and_target(price_data(1000, seed=k), market) for k, s in enumerate("AB")}
+    scores = me.evaluate_setup(me.SETUPS[name], prepared, min_train=400, test_size=120)
+    assert set(scores) == {"A", "B"}
+    for score in scores.values():
+        assert score["folds_tested"] >= me.MIN_FOLDS
+        assert 0 <= score["brier"] <= 1 and 0 <= score["baseline_brier"] <= 1
+    models = me.fit_final_models(me.SETUPS[name], prepared)
+    latest = me.latest_features(prepared["A"], me.SETUPS[name].features)
+    assert 0 <= me.yes_probability(models["A"], latest) <= 1
+
+
+def test_analyze_stocks_with_pooled_setup_keeps_bad_downloads_separate(monkeypatch):
+    def fake_download(symbol, period):
+        if symbol == "BAD":
+            raise RuntimeError("no data")
+        return price_data(n_rows=1250, seed=len(symbol))
+    monkeypatch.setattr(trading_agent, "get_stock_indicators", fake_download)
+    reports = trading_agent.analyze_stocks(["AAPL", "BAD"], me.SETUPS["beat_spy_pooled_logistic"])
+    assert isinstance(reports["BAD"], RuntimeError)
+    assert reports["AAPL"]["ml_setup"] == "beat_spy_pooled_logistic"
+    assert "S&P 500" in reports["AAPL"]["ml_question"]
+    assert reports["AAPL"]["ml_folds_tested"] >= me.MIN_FOLDS
