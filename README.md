@@ -61,6 +61,7 @@ streamlit run dashboard.py     # dashboard
 python paper_trader.py         # one bot run against the paper account
 python train_model_RFC.py MSFT # walk-forward report for one stock, by test period
 python backtest_strategy.py    # replay the bot's rules on 10 years of prices (needs Yahoo)
+python telegram_bot.py         # answer waiting Telegram commands once
 ```
 
 ### Backtest
@@ -73,6 +74,48 @@ invested money). ML probabilities are out of sample. Gemini is not simulated: it
 to agree with every rule BUY, so real buys can only be fewer. Yahoo is blocked in cloud sessions,
 so run it from the Actions tab ("Backtest trading strategy"); the report is in the run summary
 and every trade is in the `backtest-trades` artifact.
+
+## Telegram commands
+
+Send these to your bot in Telegram (only messages from `TELEGRAM_CHAT_ID` are answered;
+everyone else is ignored):
+
+| Command | What it does |
+|---|---|
+| `/status` | Pause state, last bot run, market open/closed, account value, cash, today's change |
+| `/positions` | Open positions with entry price, current price and profit/loss |
+| `/settings` | Watchlist with take-profit / stop-loss % |
+| `/pause` | No new orders at all. Stop-loss / take-profit orders already at Alpaca stay active |
+| `/pause buys` | No new buys; the bot can still sell by its rules |
+| `/resume` | Trade normally again |
+| `/help` | The list above |
+
+The bot only runs once a weekday, so it can't listen all the time. Instead
+`.github/workflows/telegram_commands.yml` runs `telegram_bot.py` every 15 minutes: it reads the
+messages waiting at Telegram (`getUpdates`), replies, and marks them read. The trading run also
+reads waiting commands before it trades, so a `/pause` sent just before a run always counts.
+GitHub runs schedules late at times; for quicker replies, trigger that workflow from cron-job.org
+every 5 minutes. Telegram keeps unread messages for 24 hours. This only works while the bot has
+no webhook set (it has none unless you added one).
+
+The pause switch is stored in Supabase. Create its table once (Supabase → SQL editor):
+
+```sql
+create table if not exists bot_control (
+  key text primary key,
+  value text not null,
+  updated_at timestamptz not null default now()
+);
+-- If SUPABASE_KEY is the anon key and row level security is on, allow the bot to use it,
+-- the same way stock_settings is set up:
+-- alter table bot_control enable row level security;
+-- create policy "bot can read and write" on bot_control for all using (true) with check (true);
+```
+
+Without the table the commands still answer, `/pause` replies that it can't save, and the bot
+trades as before. If the table exists but can't be read during a run, the bot makes no new buys
+that run (sells still allowed) and says so in Telegram. To show the commands in Telegram's `/`
+menu, run the "Telegram commands" workflow once with "register menu" ticked.
 
 ## Safety notes
 
