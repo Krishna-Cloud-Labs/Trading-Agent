@@ -176,3 +176,11 @@ def test_analyze_stocks_with_pooled_setup_keeps_bad_downloads_separate(monkeypat
     assert reports["AAPL"]["ml_setup"] == "beat_spy_pooled_logistic"
     assert "S&P 500" in reports["AAPL"]["ml_question"]
     assert reports["AAPL"]["ml_folds_tested"] >= me.MIN_FOLDS
+
+
+def test_longer_horizon_target_and_gap():
+    data = me.add_features_and_target(price_data(), price_data(seed=2), horizon=20)
+    assert data["Target"].iloc[-20:].isna().all()
+    assert data["Target"].iloc[100] == int(data["Close"].iloc[120] > data["Close"].iloc[100])
+    splits = list(me.walk_forward_splits(1000, min_train=500, test_size=60, gap=20))
+    assert all(start - end == 20 for end, start, _ in splits)

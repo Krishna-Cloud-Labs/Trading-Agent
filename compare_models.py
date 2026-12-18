@@ -3,6 +3,7 @@
     python compare_models.py                       # bot's default stocks + a wider set
     python compare_models.py AAPL MSFT NVDA GOOGL  # just these
     python compare_models.py --period 10y
+    python compare_models.py --horizon 20          # predict 20 trading days ahead
 
 Each setup gets the same walk-forward test the bot uses (train on the past,
 score on the next 3 months, 5-day gap). "Pass" means it beats the baseline
@@ -23,13 +24,13 @@ BOT_DEFAULT = ["AAPL", "MSFT", "NVDA", "GOOGL"]
 WIDER = ["AMZN", "META", "JPM", "XOM", "JNJ", "KO", "WMT", "TSLA", "CAT", "UNH", "HD", "PG"]
 
 
-def download(symbols, period):
+def download(symbols, period, horizon):
     market = get_stock_indicators(MARKET_SYMBOL, period=period)
     prepared = {}
     for symbol in symbols:
         for attempt in range(3):
             try:
-                prepared[symbol] = add_features_and_target(get_stock_indicators(symbol, period=period), market)
+                prepared[symbol] = add_features_and_target(get_stock_indicators(symbol, period=period), market, horizon)
                 break
             except Exception as error:  # Yahoo hiccups: retry, then skip the stock
                 print(f"{symbol}: download failed ({error}); attempt {attempt + 1}/3")
@@ -53,18 +54,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("symbols", nargs="*")
     parser.add_argument("--period", default="5y")
+    parser.add_argument("--horizon", type=int, default=5, help="trading days ahead to predict")
     args = parser.parse_args()
 
     groups = {"bot default": BOT_DEFAULT, "wider set": WIDER}
     if args.symbols:
         groups = {"chosen": [s.upper() for s in args.symbols]}
     for group, symbols in groups.items():
-        prepared = download(symbols, args.period)
-        print(f"\n=== {group} ({', '.join(prepared)}), {args.period} of prices ===")
+        prepared = download(symbols, args.period, args.horizon)
+        print(f"\n=== {group} ({', '.join(prepared)}), {args.period} of prices, {args.horizon}-day horizon ===")
         print(f"{'Setup':<27}{'Model':>7}{'Baseline':>10}{'Edge':>8}{'Skill':>8}  Pass")
         per_setup = {}
         for name, setup in SETUPS.items():
-            per_setup[name] = evaluate_setup(setup, prepared)
+            per_setup[name] = evaluate_setup(setup, prepared, gap=args.horizon)
             summarize(name, per_setup[name])
         print("\nPer stock (model accuracy - baseline, folds won):")
         for symbol in prepared:

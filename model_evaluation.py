@@ -129,11 +129,13 @@ LIVE_SETUP = SETUPS["up_pooled_boosted"]
 
 # ---------------------------------------------------------------- features
 
-def add_features_and_target(stock_data, market_data=None):
+def add_features_and_target(stock_data, market_data=None, horizon=HORIZON_DAYS):
     """Add the model's input columns and the 5-day-ahead answers.
 
-    Target is 1 if the close HORIZON_DAYS later is higher, 0 if not, and
-    missing (<NA>) for the last HORIZON_DAYS rows, whose future is unknown.
+    Target is 1 if the close `horizon` trading days later (default
+    HORIZON_DAYS) is higher, 0 if not, and missing (<NA>) for the last
+    `horizon` rows, whose future is unknown. Scoring a horizon other than 5
+    needs gap=horizon in the walk-forward split options.
 
     With market_data (SPY prices with Close, Fast_Average, Slow_Average),
     also adds the market inputs and Target_Beats_Market: 1 if the stock's
@@ -146,7 +148,7 @@ def add_features_and_target(stock_data, market_data=None):
     stock_data["Volatility_10_Day"] = stock_data["Daily_Return"].rolling(window=10).std()
     stock_data["Return_20_Day"] = close.pct_change(20)
 
-    future_close = close.shift(-HORIZON_DAYS)
+    future_close = close.shift(-horizon)
     stock_data[UP_TARGET] = _binary(future_close > close, future_close.isna())
 
     if market_data is not None:
@@ -160,7 +162,7 @@ def add_features_and_target(stock_data, market_data=None):
         stock_data["Relative_Return_20_Day"] = stock_data["Return_20_Day"] - stock_data["Market_Return_20_Day"]
 
         stock_future = future_close / close - 1
-        market_future = market_close.shift(-HORIZON_DAYS) / market_close - 1
+        market_future = market_close.shift(-horizon) / market_close - 1
         unknown = stock_future.isna() | market_future.isna()
         stock_data[BEATS_MARKET_TARGET] = _binary(stock_future > market_future, unknown)
     return stock_data

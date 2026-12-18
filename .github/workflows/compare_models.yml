@@ -38,6 +38,13 @@ jobs:
       - name: Same on 10 years of prices (more test periods, more evidence)
         if: github.event_name == 'pull_request'
         run: python compare_models.py --period 10y | tee -a comparison.txt
+      # Experiment: same test, predicting 20 trading days ahead instead of 5.
+      - name: 20-day horizon, 5 years
+        if: github.event_name == 'pull_request'
+        run: python compare_models.py --period 5y --horizon 20 | tee -a comparison.txt
+      - name: 20-day horizon, 10 years
+        if: github.event_name == 'pull_request'
+        run: python compare_models.py --period 10y --horizon 20 | tee -a comparison.txt
       - name: Add the report to the run summary
         if: always()
         run: |
