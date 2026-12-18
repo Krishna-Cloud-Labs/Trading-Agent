@@ -291,5 +291,5 @@ def test_retry_moves_to_next_free_model(monkeypatch):
 def test_failed_analysis_from_the_shared_download_is_raised(setup):
     client = setup(probability=70.0, rsi=50.0, gemini_action="BUY")
     with pytest.raises(RuntimeError):
-        paper_trader.run_agent_for_stock("AAPL", {}, RuntimeError("download failed"))
+        paper_trader.run_agent_for_stock("AAPL", {}, market_report=RuntimeError("download failed"))
     assert client.submitted == []

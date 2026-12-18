@@ -35,6 +35,9 @@ from risk_rules import (
     MAX_DAILY_LOSS_PCT,
     parse_stock_settings,
 )
+import telegram_bot
+from telegram_bot import PAUSE_ALL, PAUSE_BUYS, ControlStore, CommandContext
+from trade_history import save_decision, sync_trade_history
 
 # 1. Load secret keys and connect to Alpaca (Paper Mode), Gemini, and Supabase
 load_dotenv()
@@ -173,7 +176,7 @@ def log_trade_decision(market_report, decision, execution_status, filename="trad
 
 
 # 3. Main function that analyzes and trades a single stock
-def run_agent_for_stock(symbol, stock_settings, market_report=None):
+def run_agent_for_stock(symbol, stock_settings, buys_paused=False, market_report=None):
     print(f"\n--- Scanning {symbol} ---")
     account = trading_client.get_account()
     available_cash = float(account.cash)
@@ -241,6 +244,8 @@ def run_agent_for_stock(symbol, stock_settings, market_report=None):
     # Risk Manager Guardrail & Order Execution
     if has_pending_buy:
         execution_status = "SKIPPED: Pending BUY order already exists"
+    elif action == "BUY" and buys_paused:
+        execution_status = "BLOCKED: New buys paused from Telegram (/resume to undo)"
     elif override_note and override_note.startswith("BLOCKED"):
         execution_status = override_note
     elif action == "BUY" and daily_loss_exceeded(float(account.equity), float(account.last_equity)):
@@ -310,7 +315,9 @@ def run_agent_for_stock(symbol, stock_settings, market_report=None):
     if override_note and override_note not in execution_status:
         execution_status = f"{execution_status} [Gemini said {llm_action}; {override_note}]"
     print(f"Result: {execution_status}")
-    log_trade_decision(market_report, {**decision, "action": action}, execution_status)
+    final_decision = {**decision, "action": action}
+    log_trade_decision(market_report, final_decision, execution_status)
+    save_decision(supabase, market_report, final_decision, execution_status)
     return "rules_only" if rules_only else "ok"
 
 
@@ -382,6 +389,17 @@ def send_daily_portfolio_summary():
         print("Daily portfolio summary sent to Telegram.")
 
 
+def check_telegram_commands(stock_settings, store):
+    """Answer commands sent since the last check, before deciding whether to trade."""
+    context = CommandContext(
+        store, trading_client, load_settings=lambda: stock_settings,
+        default_settings=(DEFAULT_TAKE_PROFIT_PCT, DEFAULT_STOP_LOSS_PCT),
+    )
+    telegram_bot.process_commands(
+        os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID"), context
+    )
+
+
 # 4. Run the agent across your entire watchlist
 if __name__ == "__main__":
     stock_settings = load_supabase_stock_settings()
@@ -389,13 +407,31 @@ if __name__ == "__main__":
     skipped_stocks = []
     rules_only_stocks = []
 
+    # A /pause sent from Telegram takes effect here, even if the commands
+    # workflow has not run since it was sent.
+    control_store = ControlStore(supabase)
+    check_telegram_commands(stock_settings, control_store)
+    pause_mode, pause_warning = control_store.pause_mode_for_trading()
+    if pause_warning:
+        print(f"::warning file=paper_trader.py::{pause_warning}")
+    buys_paused = pause_mode == PAUSE_BUYS
+
     market_open, market_message = check_market_open()
     print(market_message)
-    if not market_open:
+    if pause_mode == PAUSE_ALL:
+        run_summary = "paused, no trades"
+        send_telegram_alert("Bot is paused from Telegram: no trades this run. Send /resume to restart.")
+        watchlist = []
+    elif not market_open:
         # Orders placed now would queue until the open and fill at an unknown
         # price, with TP/SL computed from a stale close. Only send the summary.
+        run_summary = "market closed, no trades"
         send_telegram_alert(f"No trades this run: {market_message}")
         watchlist = []
+    else:
+        run_summary = f"scanned {len(watchlist)} stock(s)" + (", buys paused" if buys_paused else "")
+        if pause_warning and buys_paused:
+            send_telegram_alert(pause_warning)
 
     # One download of SPY and, for a pooled model, one model for all stocks.
     reports = {}
@@ -407,7 +443,8 @@ if __name__ == "__main__":
 
     for stock_symbol in watchlist:
         try:
-            if run_agent_for_stock(stock_symbol, stock_settings, reports.get(stock_symbol)) == "rules_only":
+            if run_agent_for_stock(stock_symbol, stock_settings, buys_paused,
+                                   market_report=reports.get(stock_symbol)) == "rules_only":
                 rules_only_stocks.append(stock_symbol)
         except errors.APIError as api_error:
             reason = f"Gemini API {api_error.code}: {api_error.message}"
@@ -433,6 +470,17 @@ if __name__ == "__main__":
         send_telegram_alert(alert_text)
         print("Skipped-stock alert sent to Telegram.")
 
+    if skipped_stocks:
+        run_summary += f", {len(skipped_stocks)} skipped"
+    control_store.record_run(run_summary)
+
+    # Keep the full trade history (fills, including bracket take-profits and
+    # stop-losses that filled between runs) and today's account value.
+    try:
+        sync_trade_history(trading_client, supabase)
+    except Exception as error:
+        print(f"::warning file=paper_trader.py::Trade history sync failed ({error})")
+
     send_daily_portfolio_summary()
 
-    print("\nWatchlist scan complete! All decisions logged to trade_log.csv.")
+    print("\nWatchlist scan complete! All decisions logged to trade_log.csv (and Supabase when configured).")
