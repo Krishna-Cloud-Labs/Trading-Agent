@@ -25,10 +25,24 @@ technical indicators, a RandomForest model and Gemini news analysis, plus a Stre
    - No new buys once the account is down 3% or more today
 7. Buys are bracket orders (take-profit + stop-loss). Sells cancel the bracket, confirm the
    cancel, then close the position; a failed sell sends an "ACTION NEEDED" Telegram alert.
-8. Decisions are written to `trade_log.csv`, saved as a run artifact in GitHub Actions.
+8. Decisions are written to `trade_log.csv`, saved as a run artifact in GitHub Actions, and to
+   the Supabase `trade_decisions` table.
+9. At the end of every run, `trade_history.py` copies every filled Alpaca order (including
+   take-profit and stop-loss legs that filled between runs) to `trade_fills` and the day's
+   account value to `equity_snapshots`. A Supabase failure only prints a warning.
 
 The Streamlit app (`dashboard.py`) shows the paper account and runs the analysis on demand;
-`pages/1_stock_settings.py` edits the Supabase settings the bot uses.
+`pages/1_stock_settings.py` edits the Supabase settings the bot uses; `pages/2_performance.py`
+shows the account value over time, win rate, realized and unrealized P/L, profit factor, worst
+drop, results by stock and by exit type (take-profit, stop-loss, bot sell), and every closed trade.
+Trades are matched first in, first out from the filled orders.
+
+### Trade history tables (one-time setup)
+
+Run `supabase/migrations/20261218000000_trade_history.sql` once in the Supabase SQL Editor
+(or `supabase db push`). It creates `trade_fills`, `trade_decisions` and `equity_snapshots`
+with row-level security. Until it is run, the bot keeps trading and the performance page
+reads what Alpaca still has.
 
 ## Setup
 
