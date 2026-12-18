@@ -1,0 +1,44 @@
+name: Compare ML model setups
+
+# Scores every setup in model_evaluation.SETUPS on real Yahoo prices with the
+# walk-forward test. Read-only: no secrets, no orders, nothing is saved
+# except the printed report. Runs on pull requests that touch the model, and
+# from the Actions tab.
+on:
+  pull_request:
+    paths:
+      - "model_evaluation.py"
+      - "compare_models.py"
+      - "get_stock_data.py"
+      - ".github/workflows/compare_models.yml"
+  workflow_dispatch:
+    inputs:
+      period:
+        description: "How much price history (5y matches the bot)"
+        default: "5y"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q tests
+      - name: Compare setups on real prices
+        env:
+          PERIOD: ${{ inputs.period || '5y' }}
+        run: python compare_models.py --period "$PERIOD" | tee comparison.txt
+      - name: Same on 10 years of prices (more test periods, more evidence)
+        if: github.event_name == 'pull_request'
+        run: python compare_models.py --period 10y | tee -a comparison.txt
+      - name: Add the report to the run summary
+        if: always()
+        run: |
+          { echo '```'; cat comparison.txt 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
