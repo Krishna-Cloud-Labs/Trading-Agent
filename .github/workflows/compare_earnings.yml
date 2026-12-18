@@ -1,0 +1,48 @@
+name: Test earnings data as model input
+
+# Walk-forward test of earnings inputs (surprise, EPS growth, earnings
+# yield, post-earnings drift) on ~60 large US stocks, using real Yahoo
+# prices and earnings history. Read-only: no secrets, no orders, nothing
+# saved except the printed report. Does not change the live bot.
+on:
+  pull_request:
+    paths:
+      - "earnings_features.py"
+      - "earnings_experiment.py"
+      - "compare_earnings.py"
+      - ".github/workflows/compare_earnings.yml"
+  workflow_dispatch:
+    inputs:
+      period:
+        description: "How much price history"
+        default: "10y"
+      horizon:
+        description: "Trading days ahead to predict"
+        default: "20"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q tests
+      - name: Earnings test on real data
+        env:
+          PERIOD: ${{ inputs.period || '10y' }}
+          HORIZON: ${{ inputs.horizon || '20' }}
+        run: python compare_earnings.py --period "$PERIOD" --horizon "$HORIZON" | tee report.txt
+      - name: Same with the bot's 5-day horizon
+        if: github.event_name == 'pull_request'
+        run: python compare_earnings.py --period 10y --horizon 5 | tee -a report.txt
+      - name: Add the report to the run summary
+        if: always()
+        run: |
+          { echo '```'; cat report.txt 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

@@ -61,6 +61,7 @@ streamlit run dashboard.py     # dashboard
 python paper_trader.py         # one bot run against the paper account
 python train_model_RFC.py MSFT # walk-forward report for one stock, by test period
 python backtest_strategy.py    # replay the bot's rules on 10 years of prices (needs Yahoo)
+python compare_earnings.py     # does earnings data help? ~60 stocks, walk-forward (needs Yahoo)
 ```
 
 ### Backtest
@@ -73,6 +74,16 @@ invested money). ML probabilities are out of sample. Gemini is not simulated: it
 to agree with every rule BUY, so real buys can only be fewer. Yahoo is blocked in cloud sessions,
 so run it from the Actions tab ("Backtest trading strategy"); the report is in the run summary
 and every trade is in the `backtest-trades` artifact.
+
+### Earnings experiment
+
+`compare_earnings.py` tests whether earnings data (last EPS surprise, average surprise,
+EPS growth, earnings yield, the price reaction to the report and the drift since) helps,
+on ~60 large US stocks over 10 years. A report is only used from the trading day after it
+is announced (`earnings_features.py`). Two scores: calling up/down in N days against always
+saying "up" (the bot's gate), and ranking stocks against each other (top 20% vs the average
+stock, t-stat on non-overlapping periods). It does not change the live bot. Run it from the
+Actions tab ("Test earnings data as model input").
 
 ## Safety notes
 
