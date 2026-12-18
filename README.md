@@ -10,12 +10,16 @@ technical indicators, a RandomForest model and Gemini news analysis, plus a Stre
 2. `paper_trader.py` loads the watchlist and per-stock take-profit / stop-loss % from the
    Supabase `stock_settings` table (defaults: AAPL, MSFT, NVDA, GOOGL at 10% / 5%).
 3. If Alpaca's market clock says the market is closed, no orders are placed.
-4. For each stock, `trading_agent.analyze_stock` downloads 5 years of prices (yfinance),
-   computes 20/50-day averages and RSI, and trains a RandomForest for a 5-day up probability.
+4. `trading_agent.analyze_stocks` downloads 5 years of prices (yfinance) for every stock and for
+   SPY (the S&P 500), computes 20/50-day averages, RSI, and market trend and volatility inputs,
+   and gets a 5-day probability from the model setup in `model_evaluation.LIVE_SETUP`
+   (now one calibrated gradient-boosting model trained on all the stocks together).
    Before trusting it, `model_evaluation.py` runs a walk-forward test: train on the past,
    score on the next 3 months, step forward, repeat (with a 5-day gap so no training answer
-   uses a test-period price). The model must beat always guessing "the stock goes up" by at
-   least 3 percentage points overall and in at least half of the test periods.
+   uses a test-period price). The model must beat always giving the most common answer
+   ("the stock goes up") by at least 3 percentage points overall and in at least half of the
+   test periods. `compare_models.py` scores every candidate setup on real prices; it runs in
+   GitHub Actions on pull requests that change the model and from the Actions tab.
 5. Gemini reviews the numbers and recent headlines and returns BUY / SELL / HOLD with a risk level.
 6. **`risk_rules.py` has the final say** (Gemini can only veto a buy or ask for a protective sell):
    - BUY only if the ML model beats the "stock goes up" baseline, ML probability ≥ 55%,
@@ -60,6 +64,7 @@ python -m pytest -q tests      # safety tests, no network or real keys needed
 streamlit run dashboard.py     # dashboard
 python paper_trader.py         # one bot run against the paper account
 python train_model_RFC.py MSFT # walk-forward report for one stock, by test period
+python compare_models.py       # every model setup on real prices (needs Yahoo access)
 ```
 
 ## Safety notes

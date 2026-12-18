@@ -118,9 +118,13 @@ SETUPS = {s.name: s for s in [
     Setup("up_pooled_boosted", UP_TARGET, tuple(MARKET_FEATURES), "boosted_calibrated", True, _UP),
 ]}
 
-# What the bot uses live. Chosen from the real-price comparison
-# (compare_models.py); see the pull request for the numbers.
-LIVE_SETUP = SETUPS["current"]
+# What the bot uses live, chosen from the real-price comparison
+# (compare_models.py, Dec 2026). No setup beat its baseline on the bot's
+# stocks, so buys stay blocked either way. This one asks the same question
+# as before but its probabilities were closest to what happened (Brier),
+# where the old RandomForest's were the furthest off; that matters because
+# a probability of 45% or lower triggers a sell, which is not gated.
+LIVE_SETUP = SETUPS["up_pooled_boosted"]
 
 
 # ---------------------------------------------------------------- features
