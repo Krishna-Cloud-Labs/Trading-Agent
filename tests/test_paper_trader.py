@@ -286,3 +286,10 @@ def test_retry_moves_to_next_free_model(monkeypatch):
     result = trading_agent.generate_with_retry(client, "p", models=["busy-model", "free-model"])
     assert result.text == "ok"
     assert calls == ["busy-model"] * 3 + ["free-model"]
+
+
+def test_failed_analysis_from_the_shared_download_is_raised(setup):
+    client = setup(probability=70.0, rsi=50.0, gemini_action="BUY")
+    with pytest.raises(RuntimeError):
+        paper_trader.run_agent_for_stock("AAPL", {}, market_report=RuntimeError("download failed"))
+    assert client.submitted == []

@@ -133,12 +133,12 @@ elif ticker:
             c1.metric("Gemini Decision", decision["action"])
             c2.metric("Bot Action (after rules)", bot_action)
             c3.metric("Risk Level", decision["risk_level"])
-            c4.metric("ML 5-Day Up Probability", f"{report['ml_up_probability']:.1f}%")
+            c4.metric("ML Probability", f"{report['ml_up_probability']:.1f}%", help=f"Chance that {report['ml_question']}")
 
             st.caption(
                 f"ML track record (walk-forward, {report['ml_folds_tested']} test periods): "
                 f"right {report['ml_walk_forward_accuracy']}% of the time vs "
-                f"{report['ml_baseline_accuracy']}% for always guessing \"up\". "
+                f"{report['ml_baseline_accuracy']}% for always giving the most common answer. "
                 + ("Beats the baseline." if report["ml_beats_baseline"] else "Does NOT beat the baseline, so the bot will not buy on it.")
             )
             st.info(f"**Gemini Reasoning:** {decision['reason']}")
