@@ -13,6 +13,16 @@ Strategies compared on one shared paper account:
   removed, so buys follow the ML probability even when it has no proven edge.
 - brackets_only: no ML at all. Buy whenever a stock is not held and RSI < 70;
   the only exits are the take-profit and stop-loss brackets.
+- trend_20_over_50: hold a stock while its 20-day average is above its
+  50-day average. Buy when the 20-day is above the 50-day, sell when it
+  drops to or below it. No take-profit, no fixed stop-loss.
+- trend_20_over_50_trailing: the same, plus a trailing stop: sell when the
+  close falls the trailing-stop % below the highest close since buying.
+  After a trailing stop it waits for a fresh 20-over-50 cross to buy again.
+- trend_20_over_50_ml: the trend rule, but a buy also needs the ML up
+  probability >= 55% (no "beats baseline" gate). Exits on the cross down.
+- close_over_50: hold while the close is above the 50-day average. Reacts
+  faster than the 20/50 cross, but is shaken out more often.
 - buy_and_hold_100 / buy_and_hold_20: split the account equally across the
   stocks on day one and hold. The 20% version invests only 20% (the bot's
   cap on total invested money), so it shows what the same exposure earns
@@ -28,6 +38,13 @@ Honesty rules:
 - A bracket checks each day's high and low. If both the take-profit and the
   stop-loss could have filled the same day, the stop-loss is assumed first.
   A gap through a level fills at the open.
+
+Sizing: by default every strategy uses the bot's caps from risk_rules.py
+(5% of equity per stock, 20% of the account in total). With sizing="equal"
+each stock may take an equal share of the whole account instead, which shows
+what a rule earns when it is allowed to be fully invested; compare that with
+buy_and_hold_100. The trend rules exist only in this backtest: the live bot
+does not use them.
 
 Not simulated: Gemini (assumed to always agree with a rule BUY and never ask
 for a protective sell, so the bot's buys here are an upper bound), news,
@@ -57,7 +74,13 @@ STARTING_CASH = 100_000.0     # Alpaca paper accounts start with $100,000
 SLIPPAGE = 0.0005             # 0.05% worse price on market and stop fills
 TRADING_DAYS_PER_YEAR = 252
 
-STRATEGIES = ["bot_with_ml_gate", "bot_without_ml_gate", "brackets_only"]
+DEFAULT_TRAILING_STOP_PCT = 15.0   # trend_20_over_50_trailing: sell this far below the peak close
+EQUAL_WEIGHT_BUFFER = 0.98         # sizing="equal" leaves 2% room for the next open's gap
+
+BRACKET_STRATEGIES = ["bot_with_ml_gate", "bot_without_ml_gate", "brackets_only"]
+TREND_STRATEGIES = ["trend_20_over_50", "trend_20_over_50_trailing", "trend_20_over_50_ml", "close_over_50"]
+STRATEGIES = BRACKET_STRATEGIES + TREND_STRATEGIES
+SIZINGS = ["bot", "equal"]
 
 
 # ---------- Signals -------------------------------------------------------
@@ -88,20 +111,51 @@ def prepare_signals(stock_data, model_factory=make_model):
     stock_data comes from get_stock_indicators (Open/High/Low/Close plus
     Fast_Average, Slow_Average, Relative_Strength_Index). Returns only the
     rows that have an out-of-sample ML probability, with columns Open, High,
-    Low, Close, RSI, Up_Probability (0-100) and ML_Trusted.
+    Low, Close, Fast_Average (20-day), Slow_Average (50-day), RSI,
+    Up_Probability (0-100) and ML_Trusted. The averages only use closes up
+    to that day, so they are known at the close the decision is made on.
     """
     rows = labeled_rows(add_features_and_target(stock_data))
     predictions = walk_forward_predictions(rows, model_factory)
     trust = point_in_time_trust(predictions)
     signals = stock_data.loc[predictions.index, ["Open", "High", "Low", "Close"]].copy()
+    signals["Fast_Average"] = stock_data.loc[predictions.index, "Fast_Average"]
+    signals["Slow_Average"] = stock_data.loc[predictions.index, "Slow_Average"]
     signals["RSI"] = stock_data.loc[predictions.index, "Relative_Strength_Index"]
     signals["Up_Probability"] = predictions["Up_Probability"] * 100
     signals["ML_Trusted"] = predictions["Fold"].map(trust).astype(bool)
     return signals
 
 
+def _above(value, level):
+    """True / False, or None when either number is missing."""
+    try:
+        value, level = float(value), float(level)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(value) or math.isnan(level):
+        return None
+    return value > level
+
+
 def strategy_signal(strategy, row):
-    """BUY, SELL or HOLD for one stock on one day, using the bot's rules."""
+    """BUY, SELL or HOLD for one stock on one day.
+
+    Bracket strategies use the bot's rules. Trend strategies say BUY while
+    the trend is up and SELL once it is not (HOLD if an average is missing).
+    """
+    if strategy in TREND_STRATEGIES:
+        if strategy == "close_over_50":
+            up = _above(row["Close"], row["Slow_Average"])
+        else:
+            up = _above(row["Fast_Average"], row["Slow_Average"])
+        if up is None:
+            return "HOLD"
+        if not up:
+            return "SELL"
+        if strategy == "trend_20_over_50_ml":
+            return "BUY" if float(row["Up_Probability"]) >= risk_rules.BUY_MIN_PROBABILITY else "HOLD"
+        return "BUY"
     if strategy == "brackets_only":
         return "BUY" if row["RSI"] < risk_rules.RSI_OVERBOUGHT else "HOLD"
     report = {
@@ -121,15 +175,35 @@ def _common_dates(signals_by_symbol):
     return dates.sort_values()
 
 
+def shares_to_buy(sizing, price, cash, equity, held_value, pending_buy_value, symbol_count):
+    """Whole shares for a new buy. "bot" uses the bot's caps; "equal" allows
+    an equal share of the whole account per stock, limited by free cash."""
+    if sizing == "bot":
+        return risk_rules.calculate_shares_to_buy(price, cash, equity, held_value, pending_buy_value)
+    if price <= 0 or equity <= 0 or symbol_count <= 0:
+        return 0
+    spend = min(equity / symbol_count * EQUAL_WEIGHT_BUFFER, (cash - pending_buy_value) * EQUAL_WEIGHT_BUFFER)
+    return int(spend // price) if spend > 0 else 0
+
+
 def run_backtest(signals_by_symbol, strategy, take_profit_pct=risk_rules.DEFAULT_TAKE_PROFIT_PCT,
                  stop_loss_pct=risk_rules.DEFAULT_STOP_LOSS_PCT, starting_cash=STARTING_CASH,
-                 slippage=SLIPPAGE):
+                 slippage=SLIPPAGE, trailing_stop_pct=DEFAULT_TRAILING_STOP_PCT, sizing="bot"):
     """Simulate one strategy on one account. Returns (equity Series, trades DataFrame).
 
-    take_profit_pct / stop_loss_pct are either numbers or {symbol: number}.
+    take_profit_pct / stop_loss_pct are either numbers or {symbol: number};
+    they apply only to the bracket strategies. trailing_stop_pct applies only
+    to trend_20_over_50_trailing, and is checked on closes (the sell fills at
+    the next open, like every other signal).
     """
     if strategy not in STRATEGIES:
         raise ValueError(f"Unknown strategy {strategy!r}")
+    if sizing not in SIZINGS:
+        raise ValueError(f"Unknown sizing {sizing!r}")
+    uses_brackets = strategy in BRACKET_STRATEGIES
+    uses_trailing = strategy == "trend_20_over_50_trailing"
+    if uses_trailing and not (0 < trailing_stop_pct < 100):
+        raise ValueError(f"Trailing stop {trailing_stop_pct}% must be between 0 and 100")
     dates = _common_dates(signals_by_symbol)
     data = {symbol: signals.loc[dates] for symbol, signals in signals_by_symbol.items()}
 
@@ -137,9 +211,10 @@ def run_backtest(signals_by_symbol, strategy, take_profit_pct=risk_rules.DEFAULT
         return setting.get(symbol) if isinstance(setting, dict) else setting
 
     cash = float(starting_cash)
-    positions = {}       # symbol -> dict(shares, entry_date, entry_price, tp, sl)
+    positions = {}       # symbol -> dict(shares, entry_date, entry_price, tp, sl, peak)
     pending_buys = {}    # symbol -> dict(shares, tp, sl) to fill at next open
-    pending_sells = set()
+    pending_sells = {}   # symbol -> exit reason, to fill at next open
+    wait_for_new_trend = set()  # trailing-stopped symbols: no re-buy until the trend breaks
     trades = []
     equity_curve = []
     invested_curve = []
@@ -166,16 +241,16 @@ def run_backtest(signals_by_symbol, strategy, take_profit_pct=risk_rules.DEFAULT
         # 1. Morning: yesterday's orders fill at today's open.
         for symbol in sorted(pending_sells):
             if symbol in positions:
-                close_trade(symbol, date, data[symbol].at[date, "Open"] * (1 - slippage), "sell_signal")
+                close_trade(symbol, date, data[symbol].at[date, "Open"] * (1 - slippage), pending_sells[symbol])
         pending_sells.clear()
         for symbol, order in pending_buys.items():
             fill = data[symbol].at[date, "Open"] * (1 + slippage)
             cash -= order["shares"] * fill
-            positions[symbol] = {**order, "entry_date": date, "entry_price": fill}
+            positions[symbol] = {**order, "entry_date": date, "entry_price": fill, "peak": fill}
         pending_buys.clear()
 
         # 2. During the day: take-profit and stop-loss brackets.
-        for symbol in list(positions):
+        for symbol in list(positions) if uses_brackets else []:
             bar = data[symbol].loc[date]
             position = positions[symbol]
             if bar["Low"] <= position["sl"]:
@@ -197,14 +272,25 @@ def run_backtest(signals_by_symbol, strategy, take_profit_pct=risk_rules.DEFAULT
         for symbol in data:
             row = data[symbol].loc[date]
             signal = strategy_signal(strategy, row)
+            if signal == "SELL":
+                wait_for_new_trend.discard(symbol)
+            if symbol in positions and uses_trailing:
+                position = positions[symbol]
+                position["peak"] = max(position["peak"], float(row["Close"]))
+                if signal != "SELL" and row["Close"] <= position["peak"] * (1 - trailing_stop_pct / 100):
+                    pending_sells[symbol] = "trailing_stop"
+                    wait_for_new_trend.add(symbol)
+                    continue
             if signal == "SELL" and symbol in positions:
-                pending_sells.add(symbol)
-            elif signal == "BUY" and symbol not in positions and not loss_limit_hit:
+                pending_sells[symbol] = "sell_signal"
+            elif (signal == "BUY" and symbol not in positions and not loss_limit_hit
+                  and symbol not in wait_for_new_trend):
                 price = float(row["Close"])
-                shares = risk_rules.calculate_shares_to_buy(price, cash, equity,
-                                                            held_value, pending_buy_value)
+                shares = shares_to_buy(sizing, price, cash, equity, held_value, pending_buy_value, len(data))
                 if shares > 0:
-                    tp, sl = risk_rules.bracket_prices(price, pct(take_profit_pct, symbol), pct(stop_loss_pct, symbol))
+                    tp = sl = None
+                    if uses_brackets:
+                        tp, sl = risk_rules.bracket_prices(price, pct(take_profit_pct, symbol), pct(stop_loss_pct, symbol))
                     pending_buys[symbol] = {"shares": shares, "tp": tp, "sl": sl}
                     pending_buy_value += shares * price
 
@@ -272,12 +358,12 @@ def _fmt(value, spec):
 
 
 def format_table(summaries):
-    header = (f"{'strategy':<22}{'final $':>12}{'total %':>9}{'per yr %':>9}{'worst drop %':>13}"
+    header = (f"{'strategy':<27}{'final $':>12}{'total %':>9}{'per yr %':>9}{'worst drop %':>13}"
               f"{'invested %':>11}{'trades':>7}{'win %':>7}{'avg trade %':>12}{'avg days':>9}")
     lines = [header, "-" * len(header)]
     for name, s in summaries.items():
         lines.append(
-            f"{name:<22}{_fmt(s['final_value'], ',.0f'):>12}{_fmt(s['total_return_pct'], '+.1f'):>9}"
+            f"{name:<27}{_fmt(s['final_value'], ',.0f'):>12}{_fmt(s['total_return_pct'], '+.1f'):>9}"
             f"{_fmt(s['yearly_return_pct'], '+.1f'):>9}{_fmt(s['max_drawdown_pct'], '.1f'):>13}"
             f"{_fmt(s['avg_invested_pct'], '.0f'):>11}{s['trades']:>7}{_fmt(s['win_rate_pct'], '.0f'):>7}"
             f"{_fmt(s['avg_trade_return_pct'], '+.2f'):>12}{_fmt(s['avg_days_held'], '.1f'):>9}"
@@ -296,11 +382,13 @@ def per_symbol_table(trades):
     return "\n".join(lines)
 
 
-def run_all(signals_by_symbol, take_profit_pct, stop_loss_pct):
-    """Every strategy plus both buy-and-hold benchmarks. Returns (summaries, trades by strategy)."""
+def run_all(signals_by_symbol, take_profit_pct, stop_loss_pct,
+            trailing_stop_pct=DEFAULT_TRAILING_STOP_PCT, sizing="bot", strategies=None):
+    """Strategies plus both buy-and-hold benchmarks. Returns (summaries, trades by strategy)."""
     summaries, all_trades = {}, {}
-    for strategy in STRATEGIES:
-        equity, trades = run_backtest(signals_by_symbol, strategy, take_profit_pct, stop_loss_pct)
+    for strategy in strategies or STRATEGIES:
+        equity, trades = run_backtest(signals_by_symbol, strategy, take_profit_pct, stop_loss_pct,
+                                      trailing_stop_pct=trailing_stop_pct, sizing=sizing)
         summaries[strategy] = summarize(equity, trades)
         all_trades[strategy] = trades
     for fraction in (1.0, risk_rules.MAX_PORTFOLIO_FRACTION):
@@ -315,7 +403,10 @@ def main(argv=None):
     parser.add_argument("--period", default="10y", help="Yahoo history to download (the first ~2 years train the model)")
     parser.add_argument("--take-profit", type=float, default=risk_rules.DEFAULT_TAKE_PROFIT_PCT)
     parser.add_argument("--stop-loss", type=float, default=risk_rules.DEFAULT_STOP_LOSS_PCT)
-    parser.add_argument("--grid", action="store_true", help="Also try other take-profit / stop-loss pairs")
+    parser.add_argument("--trailing-stop", type=float, default=DEFAULT_TRAILING_STOP_PCT,
+                        help="Trailing stop %% for trend_20_over_50_trailing")
+    parser.add_argument("--grid", action="store_true",
+                        help="Also try other take-profit / stop-loss pairs and trailing stops")
     parser.add_argument("--trades-csv", help="Write every simulated trade to this CSV file")
     args = parser.parse_args(argv)
 
@@ -332,26 +423,49 @@ def main(argv=None):
 
     dates = _common_dates(signals_by_symbol)
     print(f"\nBacktest {dates[0].date()} to {dates[-1].date()} ({len(dates)} trading days), "
-          f"${STARTING_CASH:,.0f} start, TP {args.take_profit:g}% / SL {args.stop_loss:g}%, "
-          f"sizing and limits from risk_rules.py\n")
-    summaries, all_trades = run_all(signals_by_symbol, args.take_profit, args.stop_loss)
+          f"${STARTING_CASH:,.0f} start, TP {args.take_profit:g}% / SL {args.stop_loss:g}% (bracket rules), "
+          f"trailing stop {args.trailing_stop:g}% (trend_20_over_50_trailing)\n")
+    print("With the bot's sizing caps (5% per stock, 20% in total):")
+    summaries, all_trades = run_all(signals_by_symbol, args.take_profit, args.stop_loss, args.trailing_stop)
     print(format_table(summaries))
     for strategy in STRATEGIES:
         print(f"\n{strategy}:")
         print(per_symbol_table(all_trades[strategy]))
 
+    full_strategies = ["brackets_only"] + TREND_STRATEGIES
+    print(f"\nAllowed to be fully invested (each stock up to 1/{len(signals_by_symbol)} of the account):")
+    full_summaries, full_trades = run_all(signals_by_symbol, args.take_profit, args.stop_loss, args.trailing_stop,
+                                          sizing="equal", strategies=full_strategies)
+    print(format_table(full_summaries))
+    for strategy in TREND_STRATEGIES:
+        print(f"\n{strategy} (fully invested):")
+        print(per_symbol_table(full_trades[strategy]))
+    all_trades.update({f"{name}_full": trades for name, trades in full_trades.items()})
+
     if args.grid:
         print("\nOther take-profit / stop-loss pairs (yearly return % / worst drop % / win %):")
         pairs = [(tp, sl) for tp in (5.0, 10.0, 20.0) for sl in (3.0, 5.0, 10.0)]
-        print(f"{'TP/SL':<10}" + "".join(f"{s:>30}" for s in STRATEGIES[1:]))
+        print(f"{'TP/SL':<10}" + "".join(f"{s:>30}" for s in BRACKET_STRATEGIES[1:]))
         for tp, sl in pairs:
             cells = []
-            for strategy in STRATEGIES[1:]:
+            for strategy in BRACKET_STRATEGIES[1:]:
                 equity, trades = run_backtest(signals_by_symbol, strategy, tp, sl)
                 s = summarize(equity, trades)
                 cells.append(f"{_fmt(s['yearly_return_pct'], '+.1f')} / {_fmt(s['max_drawdown_pct'], '.1f')} / "
                              f"{_fmt(s['win_rate_pct'], '.0f')}")
             print(f"{f'{tp:g}/{sl:g}':<10}" + "".join(f"{c:>30}" for c in cells))
+
+        print("\nOther trailing stops for trend_20_over_50_trailing (yearly return % / worst drop % / win %):")
+        print(f"{'trail %':<10}" + "".join(f"{s + ' sizing':>30}" for s in SIZINGS))
+        for trail in (5.0, 8.0, 10.0, 15.0, 20.0, 25.0):
+            cells = []
+            for sizing in SIZINGS:
+                equity, trades = run_backtest(signals_by_symbol, "trend_20_over_50_trailing",
+                                              trailing_stop_pct=trail, sizing=sizing)
+                s = summarize(equity, trades)
+                cells.append(f"{_fmt(s['yearly_return_pct'], '+.1f')} / {_fmt(s['max_drawdown_pct'], '.1f')} / "
+                             f"{_fmt(s['win_rate_pct'], '.0f')}")
+            print(f"{f'{trail:g}':<10}" + "".join(f"{c:>30}" for c in cells))
 
     if args.trades_csv:
         frames = [t.assign(strategy=name) for name, t in all_trades.items() if len(t)]

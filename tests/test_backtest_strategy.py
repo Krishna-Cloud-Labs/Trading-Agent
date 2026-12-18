@@ -6,8 +6,12 @@ import backtest_strategy as bt
 import risk_rules
 
 
-def bars(closes, opens=None, highs=None, lows=None, prob=60.0, rsi=50.0, trusted=True):
-    """Hand-made signal rows in the shape prepare_signals returns."""
+def bars(closes, opens=None, highs=None, lows=None, prob=60.0, rsi=50.0, trusted=True,
+         fast=110.0, slow=100.0):
+    """Hand-made signal rows in the shape prepare_signals returns.
+
+    By default the 20-day average (fast) is above the 50-day (slow): an uptrend.
+    """
     n = len(closes)
     closes = numpy.asarray(closes, dtype=float)
     data = pandas.DataFrame({
@@ -15,6 +19,8 @@ def bars(closes, opens=None, highs=None, lows=None, prob=60.0, rsi=50.0, trusted
         "High": closes if highs is None else highs,
         "Low": closes if lows is None else lows,
         "Close": closes,
+        "Fast_Average": fast,
+        "Slow_Average": slow,
         "RSI": rsi,
         "Up_Probability": prob,
         "ML_Trusted": trusted,
@@ -66,7 +72,7 @@ def test_sell_signal_exits_at_next_open():
 
 def test_rsi_overbought_blocks_buys():
     data = bars([100] * 5, rsi=75.0)
-    for strategy in bt.STRATEGIES:
+    for strategy in bt.BRACKET_STRATEGIES:
         _, trades = bt.run_backtest({"AAA": data}, strategy)
         assert len(trades) == 0
 
@@ -125,3 +131,88 @@ def test_prepare_signals_is_out_of_sample_and_runs_end_to_end():
     summaries, _ = bt.run_all({"AAA": signals}, 10.0, 5.0)
     assert set(summaries) == set(bt.STRATEGIES) | {"buy_and_hold_100", "buy_and_hold_20"}
     print(bt.format_table(summaries))
+
+
+# ---------- Longer-holding (trend) rules ----------------------------------
+
+def test_trend_rule_holds_through_gains_and_dips_until_the_cross_down():
+    # Up 30% and a 7% dip on the way: brackets would have closed it, the trend rule holds.
+    closes = [100, 100, 110, 130, 121, 125, 125, 125]
+    fast = [110, 110, 110, 110, 110, 110, 90, 90]  # 20-day drops below 50-day on day 6
+    data = bars(closes, fast=fast)
+    _, trades = bt.run_backtest({"AAA": data}, "trend_20_over_50", slippage=0)
+    assert len(trades) == 1
+    trade = trades.iloc[0]
+    assert trade["entry_date"] == data.index[1]
+    assert trade["exit_reason"] == "sell_signal"
+    assert trade["exit_date"] == data.index[7]  # decided at day 6 close, filled day 7 open
+    assert trade["days_held"] == 6
+
+    _, bracket_trades = bt.run_backtest({"AAA": data}, "brackets_only", slippage=0)
+    assert bracket_trades.iloc[0]["exit_reason"] == "take_profit"
+
+
+def test_trend_rule_never_buys_in_a_downtrend_or_without_averages():
+    down = bars([100] * 6, fast=90.0)
+    missing = bars([100] * 6, fast=numpy.nan)
+    for strategy in bt.TREND_STRATEGIES:
+        for data in (down, missing):
+            _, trades = bt.run_backtest({"AAA": data}, strategy)
+            assert len(trades) == 0, strategy
+
+
+def test_trend_rule_ignores_rsi_and_uses_the_bot_sizing_caps():
+    data = bars([100] * 5, rsi=80.0)
+    _, trades = bt.run_backtest({"AAA": data}, "trend_20_over_50", slippage=0)
+    assert trades.iloc[0]["shares"] == 50  # 5% of $100k at $100, same cap as the bot
+    assert trades.iloc[0]["exit_reason"] == "still_open"
+
+
+def test_trailing_stop_sells_below_peak_and_waits_for_a_fresh_cross():
+    closes = [100, 100, 120, 101, 101, 101, 101, 101, 101]
+    #          buy  fill  peak  -15.8% -> sell at day 4 open, trend still up, no re-buy
+    fast = [110, 110, 110, 110, 110, 110, 90, 110, 110]  # breaks on day 6, back up on day 7
+    data = bars(closes, fast=fast)
+    _, trades = bt.run_backtest({"AAA": data}, "trend_20_over_50_trailing", slippage=0,
+                                trailing_stop_pct=15.0)
+    assert list(trades["exit_reason"]) == ["trailing_stop", "still_open"]
+    assert trades.iloc[0]["exit_date"] == data.index[4]
+    assert trades.iloc[1]["entry_date"] == data.index[8]  # re-bought after the new cross on day 7
+
+    _, plain = bt.run_backtest({"AAA": data}, "trend_20_over_50", slippage=0)
+    assert plain.iloc[0]["exit_reason"] == "sell_signal"  # no trailing stop: held to the cross down
+
+
+def test_trailing_stop_must_be_a_sensible_percentage():
+    with pytest.raises(ValueError):
+        bt.run_backtest({"AAA": bars([100] * 3)}, "trend_20_over_50_trailing", trailing_stop_pct=0)
+
+
+def test_trend_with_ml_needs_the_probability_to_buy_but_not_to_hold():
+    probs = [50, 60, 40, 40, 40]
+    data = bars([100] * 5, prob=probs)
+    _, trades = bt.run_backtest({"AAA": data}, "trend_20_over_50_ml", slippage=0)
+    assert len(trades) == 1
+    assert trades.iloc[0]["entry_date"] == data.index[2]   # day 1 had 60%
+    assert trades.iloc[0]["exit_reason"] == "still_open"   # low ML probability alone does not sell
+
+
+def test_close_over_50_sells_when_the_close_drops_below_the_50_day():
+    data = bars([105, 105, 99, 99], slow=100.0)
+    _, trades = bt.run_backtest({"AAA": data}, "close_over_50", slippage=0)
+    assert trades.iloc[0]["exit_reason"] == "sell_signal"
+    assert trades.iloc[0]["exit_date"] == data.index[3]
+
+
+def test_equal_sizing_can_be_fully_invested_but_never_overspends():
+    rng = numpy.random.default_rng(2)
+    symbols = {f"S{k}": bars(100 * numpy.exp(numpy.cumsum(rng.normal(0.001, 0.01, 200))))
+               for k in range(4)}
+    equity, trades = bt.run_backtest(symbols, "trend_20_over_50", sizing="equal")
+    invested = equity.attrs["invested_fraction"]
+    assert invested.iloc[5:].min() > 0.9
+    assert invested.max() <= 1.0
+    capped, _ = bt.run_backtest(symbols, "trend_20_over_50")
+    assert capped.attrs["invested_fraction"].max() <= risk_rules.MAX_PORTFOLIO_FRACTION + 0.03
+    with pytest.raises(ValueError):
+        bt.run_backtest(symbols, "trend_20_over_50", sizing="everything")

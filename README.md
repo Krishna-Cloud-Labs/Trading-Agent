@@ -85,7 +85,14 @@ daily loss limit, take-profit / stop-loss brackets) on one $100,000 paper accoun
 the bot as it runs (with the ML gate), the same rules without the gate, brackets only (no ML,
 buy when RSI < 70), and buy-and-hold with 100% and with 20% of the account (the bot's cap on
 invested money). ML probabilities are out of sample. Gemini is not simulated: it is assumed
-to agree with every rule BUY, so real buys can only be fewer. Yahoo is blocked in cloud sessions,
+to agree with every rule BUY, so real buys can only be fewer.
+
+It also tests longer-holding trend rules that exist only in the backtest (the live bot does not
+use them): hold while the 20-day average is above the 50-day (`trend_20_over_50`), the same with
+a trailing stop (`--trailing-stop`, default 15%), the same with an ML probability check on buys,
+and hold while the close is above the 50-day average (`close_over_50`). Trend rules have no
+take-profit or fixed stop-loss. The report shows every rule twice: with the bot's sizing caps
+(5% per stock, 20% in total) and allowed to be fully invested, to compare with buy-and-hold 100%. Yahoo is blocked in cloud sessions,
 so run it from the Actions tab ("Backtest trading strategy"); the report is in the run summary
 and every trade is in the `backtest-trades` artifact.
 
